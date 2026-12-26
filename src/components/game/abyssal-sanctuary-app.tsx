@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import {
   AlertTriangle,
-  ArrowUpCircle,
   Calendar,
   Cloud,
   Expand,
@@ -15,7 +14,6 @@ import {
   Search,
   Smile,
   Sparkles,
-  Trash2,
   Trophy,
   Users,
   Volume2,
@@ -24,11 +22,9 @@ import {
 } from "lucide-react";
 import {
   BUILDING_DEFS,
-  MAX_BUILDING_LEVEL,
   PLACEABLE_BUILDINGS,
   SECTOR_TIERS,
   TECH_TREE,
-  getUpgradeCost,
   isTileUnlocked,
 } from "@/lib/game/config";
 import { getLocalDateKey, msUntilNextLocalMidnight } from "@/lib/game/date";
@@ -69,6 +65,7 @@ import type {
 import { createHubBridge } from "@/lib/hub-bridge";
 import { AdvisorModal } from "./advisor-modal";
 import { LeaderboardModal } from "./leaderboard-modal";
+import { MapDetailCard } from "./map-detail-card";
 import { SeabedMap, type MapParticle } from "./seabed-map";
 import { TechModal } from "./tech-modal";
 
@@ -467,10 +464,37 @@ export function AbyssalSanctuaryApp() {
     showToast("New Abyssal Sanctuary initialized.");
   };
 
+  const handlePlaceAt = (x: number, y: number, type: PlaceableBuildingType) => {
+    if (dailyFinished) return;
+    const tile = state.tiles[tileIndex(x, y)];
+    if (!tile) return;
+    const res = placeBuilding(state, x, y, type, Date.now());
+    if (!res.ok) {
+      playErrorSound();
+      showToast(res.reason);
+      return;
+    }
+    playBuildSound();
+    const def = BUILDING_DEFS[type];
+    const hasTerrainBonus = def.preferredTerrain && tile.terrain === def.preferredTerrain;
+    spawnParticle(
+      x,
+      y,
+      def.accentColor,
+      hasTerrainBonus ? `${def.shortName} 2×!` : `+${def.shortName}`,
+    );
+    if (type === "dome" || type === "arcology") {
+      triggerShake();
+    }
+    setState(res.state);
+    setSelectedTile({ x, y });
+    persistLocal(res.state);
+  };
+
   const handleTileTap = (x: number, y: number) => {
     if (dailyFinished) return;
     if (!isTileUnlocked(x, y, state.sectorTier)) {
-      setTechModalTab("expand");
+      setSelectedTile({ x, y });
       return;
     }
 
@@ -478,7 +502,10 @@ export function AbyssalSanctuaryApp() {
     if (!tile) return;
 
     if (selectedTool === "demolish") {
-      if (!tile.building) return;
+      if (!tile.building) {
+        setSelectedTile({ x, y });
+        return;
+      }
       const res = demolishBuilding(state, x, y);
       if (!res.ok) {
         playErrorSound();
@@ -493,7 +520,7 @@ export function AbyssalSanctuaryApp() {
       return;
     }
 
-    // Tapping an existing building selects it for inspection/upgrade
+    // Tapping an existing building selects it for detailed inspection/upgrade
     if (tile.building) {
       setSelectedTile({ x, y });
       return;
@@ -505,27 +532,7 @@ export function AbyssalSanctuaryApp() {
     }
 
     // Place selected building
-    const res = placeBuilding(state, x, y, selectedTool, Date.now());
-    if (!res.ok) {
-      playErrorSound();
-      showToast(res.reason);
-      return;
-    }
-    playBuildSound();
-    const def = BUILDING_DEFS[selectedTool];
-    const hasTerrainBonus = def.preferredTerrain && tile.terrain === def.preferredTerrain;
-    spawnParticle(
-      x,
-      y,
-      def.accentColor,
-      hasTerrainBonus ? `${def.shortName} 2×!` : `+${def.shortName}`,
-    );
-    if (selectedTool === "dome" || selectedTool === "arcology") {
-      triggerShake();
-    }
-    setState(res.state);
-    setSelectedTile({ x, y });
-    persistLocal(res.state);
+    handlePlaceAt(x, y, selectedTool);
   };
 
   const handleUpgradeSelected = () => {
@@ -605,16 +612,6 @@ export function AbyssalSanctuaryApp() {
   const inspectedTile = selectedTile
     ? state.tiles[tileIndex(selectedTile.x, selectedTile.y)]
     : null;
-  const inspectedBuilding = inspectedTile?.building ?? null;
-  const inspectedUpgradeCost = inspectedBuilding
-    ? getUpgradeCost(inspectedBuilding.type, inspectedBuilding.level)
-    : null;
-  const canUpgradeInspected =
-    inspectedBuilding !== null &&
-    inspectedBuilding.type !== "pipeline" &&
-    inspectedBuilding.level < MAX_BUILDING_LEVEL &&
-    inspectedUpgradeCost !== null &&
-    canAfford(state.resources, inspectedUpgradeCost);
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#040b16] text-slate-100">
@@ -930,53 +927,19 @@ export function AbyssalSanctuaryApp() {
       {/* BOTTOM 40% THUMB ZONE DOCK */}
       <footer className="shrink-0 border-t border-cyan-500/20 bg-[#061326]/95 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:px-4">
         <div className="mx-auto flex max-w-3xl flex-col gap-2">
-          {/* Context Strip: Selected Facility Inspector OR Next Milestone Momentum */}
-          {inspectedBuilding && selectedTile ? (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-[#0a1e38] px-3 py-1.5 text-xs">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 font-bold text-white">
-                  <span className="truncate">{BUILDING_DEFS[inspectedBuilding.type].name}</span>
-                  <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-200">
-                    Lv {inspectedBuilding.level}
-                  </span>
-                  {economy.connectedIndices.has(tileIndex(selectedTile.x, selectedTile.y)) ? (
-                    <span className="text-[10px] font-semibold text-emerald-300">
-                      +{economy.networkBonusPct}% Link
-                    </span>
-                  ) : (
-                    <span className="text-[10px] font-semibold text-rose-300">Unlinked</span>
-                  )}
-                </div>
-                <div className="truncate text-[11px] text-slate-400">
-                  {BUILDING_DEFS[inspectedBuilding.type].tagline}
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {inspectedBuilding.type !== "pipeline" &&
-                  inspectedBuilding.level < MAX_BUILDING_LEVEL &&
-                  inspectedUpgradeCost && (
-                    <button
-                      type="button"
-                      disabled={!canUpgradeInspected}
-                      onClick={handleUpgradeSelected}
-                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 transition hover:bg-amber-300 active:scale-95 disabled:bg-slate-800 disabled:text-slate-500"
-                    >
-                      <ArrowUpCircle className="h-3.5 w-3.5" />
-                      💎{inspectedUpgradeCost.minerals ?? 0} ◈{inspectedUpgradeCost.credits ?? 0}
-                    </button>
-                  )}
-                {inspectedBuilding.type !== "command" && (
-                  <button
-                    type="button"
-                    onClick={handleDemolishSelected}
-                    aria-label="Demolish facility"
-                    className="flex h-[38px] w-[38px] items-center justify-center rounded-lg border border-rose-500/40 bg-rose-950/40 text-rose-300 transition hover:bg-rose-900/50"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                )}
-              </div>
-            </div>
+          {/* Context Strip: Selected Building / Resource Node Inspector OR Next Milestone Momentum */}
+          {inspectedTile ? (
+            <MapDetailCard
+              tile={inspectedTile}
+              state={state}
+              economy={economy}
+              disabled={dailyFinished}
+              onQuickBuild={handlePlaceAt}
+              onUpgrade={handleUpgradeSelected}
+              onDemolish={handleDemolishSelected}
+              onOpenExpand={() => setTechModalTab("expand")}
+              onDismiss={() => setSelectedTile(null)}
+            />
           ) : nextMilestone ? (
             <div className="flex items-center gap-3 rounded-xl border border-slate-800/90 bg-[#081930] px-3 py-1.5 text-[11px]">
               <span className="shrink-0 font-semibold text-cyan-300">
