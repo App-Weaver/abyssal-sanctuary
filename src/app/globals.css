@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #0f172a;
-  --primary: #4f46e5;
+  --background: #040b16;
+  --foreground: #e2f1ff;
+  --primary: #06b6d4;
 }
 
 @theme inline {
@@ -15,8 +15,9 @@
 }
 
 body {
-  background: var(--background);
+  background: radial-gradient(circle at 50% 0%, #0b223d 0%, #040b16 68%);
   color: var(--foreground);
+  overscroll-behavior: none;
 }
 
 @keyframes notice-in {
@@ -30,8 +31,110 @@ body {
   }
 }
 
+@keyframes dome-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pipeline-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sonar-ping {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+@keyframes float-up {
+  0% {
+    opacity: 1;
+    transform: translateY(0px) scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-28px) scale(1.05);
+  }
+}
+
+@keyframes micro-shake {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-3px, 2px); }
+  40% { transform: translate(3px, -2px); }
+  60% { transform: translate(-2px, -1px); }
+  80% { transform: translate(2px, 1px); }
+}
+
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .animate-notice-in {
-  animation: notice-in 200ms ease-out;
+  animation: notice-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-dome-pop {
+  animation: dome-pop 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.animate-pipeline-flow {
+  animation: pipeline-flow 1.4s linear infinite;
+}
+
+.animate-sonar-ping {
+  animation: sonar-ping 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.animate-float-up {
+  animation: float-up 950ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-micro-shake {
+  animation: micro-shake 220ms ease-out;
+}
+
+.animate-sheet-up {
+  animation: sheet-up 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Hide scrollbar for clean mobile thumb dock */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

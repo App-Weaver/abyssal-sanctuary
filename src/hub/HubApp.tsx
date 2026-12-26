@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Home from "@/app/page";
+import { AbyssalSanctuaryApp } from "@/components/game/abyssal-sanctuary-app";
 import {
   createHubBridge,
   isEmbeddedInHub,
@@ -77,7 +77,7 @@ export function HubApp() {
           </div>
         </main>
       ) : (
-        <Home />
+        <AbyssalSanctuaryApp />
       )}
     </HubNavigationProvider>
   );
