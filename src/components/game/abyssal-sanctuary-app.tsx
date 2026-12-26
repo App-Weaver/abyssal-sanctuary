@@ -732,9 +732,9 @@ export function AbyssalSanctuaryApp() {
         />
       </div>
 
-      {/* FLOATING TRANSLUCENT TOP HUD */}
+      {/* FLOATING FROSTED GLASS DIEGETIC TOP HUD */}
       <header className="pointer-events-none absolute inset-x-0 top-0 z-30 px-2 pt-2 sm:px-4 sm:pt-3">
-        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-500/25 bg-[#051124]/78 px-2.5 py-2 shadow-xl backdrop-blur-md sm:px-3.5">
+        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-300/20 bg-[#051428]/68 px-2.5 py-2 shadow-[0_12px_36px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(186,230,253,0.16)] backdrop-blur-xl sm:px-3.5">
           {/* Row 1: Brand + Mode + Pop + Controls */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -1049,9 +1049,9 @@ export function AbyssalSanctuaryApp() {
         </div>
       )}
 
-      {/* FLOATING TRANSLUCENT BOTTOM THUMB-ZONE HUD */}
+      {/* FLOATING FROSTED GLASS DIEGETIC BOTTOM THUMB-ZONE HUD */}
       <footer className="pointer-events-none absolute inset-x-0 bottom-0 z-30 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-3">
-        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-500/25 bg-[#051124]/82 p-2 shadow-2xl backdrop-blur-md sm:p-2.5">
+        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-300/20 bg-[#051428]/70 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(186,230,253,0.16)] backdrop-blur-xl sm:p-2.5">
           {/* Context Strip: Selected Building / Resource Node Inspector OR Next Milestone Momentum */}
           {inspectedTile ? (
             <MapDetailCard

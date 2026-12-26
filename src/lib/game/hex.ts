@@ -1,7 +1,9 @@
 import { GRID_SIZE } from "./config";
 
-export const HEX_RADIUS = 44;
+export const HEX_RADIUS = 46;
 export const SQRT3 = Math.sqrt(3);
+/** ~30-degree oblique camera tilt vertical foreshortening factor for 2.5D diorama projection */
+export const OBLIQUE_TILT_SCALE = 0.72;
 
 export interface AxialCoord {
   q: number;
@@ -36,12 +38,12 @@ export function axialToGrid(q: number, r: number): GridCoord {
 }
 
 /**
- * Converts axial (q, r) to world-space pixel center (pointy-top hexagon).
+ * Converts axial (q, r) to oblique 2.5D world-space pixel center (pointy-top hexagon).
  */
 export function axialToWorld(q: number, r: number, radius: number = HEX_RADIUS): WorldPoint {
   return {
     x: radius * SQRT3 * (q + r / 2),
-    y: radius * 1.5 * r,
+    y: radius * 1.5 * r * OBLIQUE_TILT_SCALE,
   };
 }
 
@@ -75,11 +77,12 @@ export function axialRound(fq: number, fr: number): AxialCoord {
 }
 
 /**
- * Inverse world-space pixel -> axial hex hit test.
+ * Inverse oblique world-space pixel -> axial hex hit test.
  */
 export function worldToAxial(wx: number, wy: number, radius: number = HEX_RADIUS): AxialCoord {
-  const fq = ((SQRT3 / 3) * wx - (1 / 3) * wy) / radius;
-  const fr = ((2 / 3) * wy) / radius;
+  const flatY = wy / OBLIQUE_TILT_SCALE;
+  const fq = ((SQRT3 / 3) * wx - (1 / 3) * flatY) / radius;
+  const fr = ((2 / 3) * flatY) / radius;
   return axialRound(fq, fr);
 }
 
@@ -94,7 +97,7 @@ export function worldToGrid(wx: number, wy: number, radius: number = HEX_RADIUS)
 }
 
 /**
- * Returns the 6 corner vertices of a pointy-top hexagon centered at (cx, cy).
+ * Returns the 6 oblique-projected corner vertices of a pointy-top hexagon centered at (cx, cy).
  * Corner i is at angle (60 * i - 30) degrees.
  */
 export function getHexCorners(cx: number, cy: number, radius: number = HEX_RADIUS): WorldPoint[] {
@@ -103,7 +106,7 @@ export function getHexCorners(cx: number, cy: number, radius: number = HEX_RADIU
     const angleRad = ((60 * i - 30) * Math.PI) / 180;
     corners.push({
       x: cx + radius * Math.cos(angleRad),
-      y: cy + radius * Math.sin(angleRad),
+      y: cy + radius * Math.sin(angleRad) * OBLIQUE_TILT_SCALE,
     });
   }
   return corners;
