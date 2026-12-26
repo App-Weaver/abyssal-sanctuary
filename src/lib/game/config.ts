@@ -280,9 +280,23 @@ export const MILESTONES: MilestoneDefinition[] = [
   { id: "tech_8", title: "Master Architect (All Techs)", target: 8, metric: "techCount", rewardCredits: 500 },
 ];
 
+export const INITIAL_UNLOCKED_COORDS: ReadonlyArray<{ x: number; y: number }> = [
+  { x: 4, y: 4 }, // Command Nexus
+  { x: 5, y: 4 }, // Adjacent Hydrothermal Vent
+  { x: 4, y: 5 }, // Adjacent Kelp Trench
+];
+
 export function isTileUnlocked(x: number, y: number, sectorTier: 1 | 2 | 3): boolean {
   const { min, max } = SECTOR_TIERS[sectorTier].bounds;
   return x >= min && x <= max && y >= min && y <= max;
+}
+
+export function getTileUnlockCost(unlockedCount: number): Partial<Resources> {
+  const extra = Math.max(0, unlockedCount - INITIAL_UNLOCKED_COORDS.length);
+  return {
+    minerals: Math.round(14 + extra * 3.5),
+    credits: Math.round(10 + extra * 2.5),
+  };
 }
 
 export function getUpgradeCost(type: BuildingType, currentLevel: number): Partial<Resources> {

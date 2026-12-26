@@ -26,7 +26,6 @@ import {
   PLACEABLE_BUILDINGS,
   SECTOR_TIERS,
   TECH_TREE,
-  isTileUnlocked,
 } from "@/lib/game/config";
 import { getLocalDateKey, msUntilNextLocalMidnight } from "@/lib/game/date";
 import {
@@ -39,11 +38,13 @@ import {
   getBuildingCost,
   getNextMilestoneProgress,
   getRecommendedTile,
+  isTileExpanded,
   placeBuilding,
   researchTech,
   sanitizeSaveState,
   tileIndex,
   triggerSurge,
+  unlockTile,
   upgradeBuilding,
 } from "@/lib/game/engine";
 import {
@@ -533,7 +534,7 @@ export function AbyssalSanctuaryApp() {
 
   const handleTileTap = (x: number, y: number) => {
     if (dailyFinished) return;
-    if (!isTileUnlocked(x, y, state.sectorTier)) {
+    if (!isTileExpanded(state, x, y)) {
       setSelectedTile({ x, y });
       return;
     }
@@ -618,6 +619,22 @@ export function AbyssalSanctuaryApp() {
     void persistCloud(res.state);
     const tech = TECH_TREE.find((t) => t.id === techId);
     showToast(`Researched ${tech?.name ?? "Technology"}!`);
+  };
+
+  const handleUnlockTile = (x: number, y: number) => {
+    if (dailyFinished) return;
+    const res = unlockTile(state, x, y);
+    if (!res.ok) {
+      playErrorSound();
+      showToast(res.reason);
+      return;
+    }
+    playExpandSound();
+    spawnParticle(x, y, "#38bdf8", "Surveyed!");
+    setState(res.state);
+    setSelectedTile({ x, y });
+    persistLocal(res.state);
+    void persistCloud(res.state);
   };
 
   const handleExpandSector = () => {
@@ -1043,6 +1060,7 @@ export function AbyssalSanctuaryApp() {
               economy={economy}
               disabled={dailyFinished}
               onQuickBuild={handlePlaceAt}
+              onUnlockTile={handleUnlockTile}
               onUpgrade={handleUpgradeSelected}
               onDemolish={handleDemolishSelected}
               onOpenExpand={() => setTechModalTab("expand")}

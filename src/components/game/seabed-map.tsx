@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compass, Layers, LocateFixed, ZoomIn, ZoomOut } from "lucide-react";
 import { BUILDING_DEFS, GRID_SIZE, isTileUnlocked } from "@/lib/game/config";
+import { getUnlockedTileSet, isFrontierTile } from "@/lib/game/engine";
 import {
   AXIAL_EDGE_NEIGHBORS,
   HEX_RADIUS,
@@ -14,6 +15,16 @@ import {
   tileHash,
   worldToGrid,
 } from "@/lib/game/hex";
+import {
+  CLOUD_SPRITE_SIZE,
+  TILE_SPRITE_ANCHOR_X,
+  TILE_SPRITE_ANCHOR_Y,
+  TILE_SPRITE_H,
+  TILE_SPRITE_W,
+  getFogCloudSprite,
+  getFogTileSprite,
+  getTileSprite,
+} from "@/lib/game/hex-sprites";
 import type {
   BuildingType,
   GameSaveState,
@@ -44,8 +55,8 @@ interface SeabedMapProps {
 }
 
 const COL_LABELS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
-const MIN_ZOOM = 0.52;
-const MAX_ZOOM = 2.15;
+const MIN_ZOOM = 0.56;
+const MAX_ZOOM = 2.25;
 const DRAG_THRESHOLD_PX = 8;
 
 const NODE_COLORS: Record<Exclude<TerrainType, "plain">, string> = {
@@ -76,552 +87,710 @@ function drawRoundedRect(
   h: number,
   r: number,
 ) {
+  const radius = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
   ctx.closePath();
 }
 
-function drawProceduralBiome(
+function drawDropShadow(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  alpha = 0.42,
+) {
+  ctx.save();
+  ctx.fillStyle = `rgba(2, 6, 15, ${alpha})`;
+  ctx.beginPath();
+  ctx.ellipse(cx + 3.5, cy + 4.5, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Draws solid 2.5D shaded terrain props (multi-faceted ridges, volcanic vents with
+ * ambient steam, swaying kelp trenches, and basalt outcrops) with grounded drop shadows.
+ */
+function drawTerrainProps25D(
   ctx: CanvasRenderingContext2D,
   tile: SeabedTile,
   cx: number,
   cy: number,
-  unlocked: boolean,
-  highlighted: boolean,
-  tSec: number,
+  t: number,
   reducedMotion: boolean,
+  isNodeHighlighted: boolean,
 ) {
-  const r = HEX_RADIUS - 1.4;
-  traceHexPath(ctx, cx, cy, r);
+  const hasBuilding = Boolean(tile.building);
 
-  if (!unlocked) {
-    ctx.fillStyle = "#040a14";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(30, 58, 95, 0.35)";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 3]);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Subtle lock glyph in center
-    ctx.save();
-    ctx.strokeStyle = "rgba(71, 85, 105, 0.45)";
-    ctx.fillStyle = "rgba(15, 23, 42, 0.65)";
-    ctx.lineWidth = 1.4;
+  // Subtle ambient ground glow beneath occupied resource nodes
+  if (hasBuilding && tile.terrain !== "plain") {
+    const color = NODE_COLORS[tile.terrain];
+    const g = ctx.createRadialGradient(cx, cy + 2, 4, cx, cy + 2, HEX_RADIUS * 0.7);
+    g.addColorStop(0, `${color}3a`);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.arc(cx, cy - 3, 4.5, Math.PI, 0);
-    ctx.stroke();
-    drawRoundedRect(ctx, cx - 6, cy - 2, 12, 9, 2);
+    ctx.arc(cx, cy + 2, HEX_RADIUS * 0.7, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
-    ctx.restore();
     return;
   }
 
-  // Layered biome gradient
-  const grad = ctx.createRadialGradient(cx, cy - 6, 4, cx, cy, r);
-  if (tile.terrain === "vent") {
-    grad.addColorStop(0, highlighted ? "#4a1f0b" : "#2c160c");
-    grad.addColorStop(1, "#0b1a2e");
-  } else if (tile.terrain === "ridge") {
-    grad.addColorStop(0, highlighted ? "#331a5e" : "#1d153b");
-    grad.addColorStop(1, "#0b1a2e");
-  } else if (tile.terrain === "trench") {
-    grad.addColorStop(0, highlighted ? "#0a4736" : "#082d26");
-    grad.addColorStop(1, "#0b1a2e");
-  } else {
-    grad.addColorStop(0, "#102845");
-    grad.addColorStop(1, "#08172b");
-  }
+  if (hasBuilding) return;
 
-  ctx.fillStyle = grad;
-  ctx.fill();
-
-  // Subtle hex border
-  ctx.strokeStyle = highlighted
-    ? tile.terrain !== "plain"
-      ? NODE_COLORS[tile.terrain]
-      : "#22d3ee"
-    : "rgba(34, 211, 238, 0.16)";
-  ctx.lineWidth = highlighted ? 2 : 1;
-  ctx.stroke();
-
-  // Procedural seabed props (when empty or subtle halo under buildings)
-  const h1 = tileHash(tile.x, tile.y, 1);
-  const h2 = tileHash(tile.x, tile.y, 2);
-
-  if (tile.terrain === "plain" && !tile.building) {
-    // Deterministic seabed pebbles & contour arc
-    ctx.save();
-    ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
-    ctx.beginPath();
-    ctx.ellipse(cx + (h1 - 0.5) * 22, cy + (h2 - 0.5) * 18, 6 + h1 * 5, 3 + h2 * 2, h1 * 2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "rgba(148, 163, 184, 0.12)";
-    ctx.beginPath();
-    ctx.arc(cx - (h2 - 0.5) * 20, cy + (h1 - 0.5) * 16, 2.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    return;
-  }
-
-  if (tile.building && tile.terrain !== "plain") {
-    // Persistent resource node glow halo beneath occupied building
-    ctx.save();
-    ctx.fillStyle = NODE_COLORS[tile.terrain];
-    ctx.globalAlpha = highlighted ? 0.28 : 0.15;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 0.72, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    return;
-  }
-
-  if (tile.terrain === "vent") {
-    // Hydrothermal vent chimney + glowing lava fissure + rising thermal bubbles
-    ctx.save();
-    const pulse = reducedMotion ? 0.35 : 0.28 + Math.sin(tSec * 2.8 + h1 * 6) * 0.1;
-    ctx.fillStyle = `rgba(251, 146, 60, ${pulse})`;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + 7, 17, 9, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Basalt chimney cone
-    ctx.fillStyle = "#5c210b";
-    ctx.strokeStyle = "#fb923c";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(cx - 11, cy + 12);
-    ctx.lineTo(cx - 4, cy - 4);
-    ctx.lineTo(cx + 4, cy - 4);
-    ctx.lineTo(cx + 11, cy + 12);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Rising bubbles
-    for (let i = 0; i < 3; i++) {
-      const phase = reducedMotion ? i * 0.33 : (tSec * 0.65 + h1 + i * 0.33) % 1;
-      const bx = cx + Math.sin(phase * 6 + i) * 5;
-      const by = cy - 4 - phase * 18;
-      ctx.fillStyle = `rgba(253, 186, 116, ${1 - phase})`;
+  if (tile.terrain === "plain") {
+    // Grounded shaded basalt pebbles
+    const count = 2 + Math.floor(tileHash(tile.x, tile.y, 1) * 2);
+    for (let i = 0; i < count; i++) {
+      const ox = (tileHash(tile.x, tile.y, 10 + i) - 0.5) * 32;
+      const oy = (tileHash(tile.x, tile.y, 20 + i) - 0.5) * 22;
+      const rw = 2.6 + tileHash(tile.x, tile.y, 30 + i) * 2.8;
+      const rh = rw * 0.65;
+      ctx.fillStyle = "rgba(3, 8, 18, 0.4)";
       ctx.beginPath();
-      ctx.arc(bx, by, 2.3 - phase * 1.1, 0, Math.PI * 2);
+      ctx.ellipse(cx + ox + 1.4, cy + oy + 1.6, rw, rh, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const g = ctx.createLinearGradient(cx + ox - rw, cy + oy - rh, cx + ox + rw, cy + oy + rh);
+      g.addColorStop(0, "#3b5d7a");
+      g.addColorStop(1, "#132638");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(cx + ox, cy + oy, rw, rh, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.restore();
-  } else if (tile.terrain === "ridge") {
-    // Faceted violet crystal cluster
-    ctx.save();
-    ctx.fillStyle = "rgba(167, 139, 250, 0.2)";
+    return;
+  }
+
+  if (tile.terrain === "vent") {
+    // Grounded shadow + 2.5D volcanic cone with lit left slope & shaded right slope
+    drawDropShadow(ctx, cx, cy + 5, 16, 8.5, 0.45);
+
+    // Warm magma floor spill
+    const glowR = isNodeHighlighted ? 26 : 19;
+    const glow = ctx.createRadialGradient(cx, cy - 2, 1, cx, cy, glowR);
+    glow.addColorStop(0, "rgba(251, 146, 60, 0.55)");
+    glow.addColorStop(0.6, "rgba(234, 88, 12, 0.16)");
+    glow.addColorStop(1, "rgba(234, 88, 12, 0)");
+    ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.ellipse(cx, cy + 9, 16, 8, 0, 0, Math.PI * 2);
+    ctx.arc(cx, cy, glowR, 0, Math.PI * 2);
     ctx.fill();
 
-    const drawShard = (ox: number, oy: number, w: number, h: number, fill: string) => {
-      ctx.fillStyle = fill;
-      ctx.strokeStyle = "#c4b5fd";
-      ctx.lineWidth = 1.2;
+    // Left lit slope of volcanic chimney
+    ctx.beginPath();
+    ctx.moveTo(cx - 14, cy + 9);
+    ctx.lineTo(cx - 5, cy - 7);
+    ctx.lineTo(cx, cy - 5);
+    ctx.lineTo(cx, cy + 11);
+    ctx.closePath();
+    ctx.fillStyle = "#4b3834";
+    ctx.fill();
+
+    // Right shaded slope of volcanic chimney
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 5);
+    ctx.lineTo(cx + 5, cy - 7);
+    ctx.lineTo(cx + 14, cy + 9);
+    ctx.lineTo(cx, cy + 11);
+    ctx.closePath();
+    ctx.fillStyle = "#24191b";
+    ctx.fill();
+
+    // Secondary side vent mound
+    ctx.beginPath();
+    ctx.moveTo(cx - 18, cy + 11);
+    ctx.lineTo(cx - 12, cy + 1);
+    ctx.lineTo(cx - 6, cy + 11);
+    ctx.closePath();
+    ctx.fillStyle = "#362727";
+    ctx.fill();
+
+    // Molten crater rim & glowing caldera
+    ctx.fillStyle = "#1c1215";
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 6.5, 5.4, 2.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const pulse = reducedMotion ? 1 : 0.8 + 0.2 * Math.sin(t * 3.4 + tile.x + tile.y);
+    ctx.fillStyle = `rgba(253, 186, 116, ${0.9 * pulse})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 6.6, 3.8, 1.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ambient rising particle steam puffs
+    if (!reducedMotion) {
+      for (let s = 0; s < 4; s++) {
+        const phase = (t * 0.42 + s * 0.25 + tileHash(tile.x, tile.y, 40 + s)) % 1;
+        const driftX = Math.sin(t * 1.4 + s * 2.1 + tile.x) * (2.5 + phase * 5);
+        const sy = cy - 9 - phase * 24;
+        const sr = 2.2 + phase * 6.5;
+        const alpha = (1 - phase) * Math.min(1, phase * 4) * 0.28;
+        ctx.fillStyle = `rgba(226, 232, 240, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(cx + driftX, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    return;
+  }
+
+  if (tile.terrain === "ridge") {
+    // Grounded drop shadow for multi-faceted mountain peaks
+    drawDropShadow(ctx, cx, cy + 6, 19, 9, 0.48);
+
+    const drawFacetedPeak = (
+      px: number,
+      py: number,
+      w: number,
+      h: number,
+      lit: string,
+      mid: string,
+      shade: string,
+      tipGlow: string,
+    ) => {
+      // Left sun-lit facet
       ctx.beginPath();
-      ctx.moveTo(cx + ox - w, cy + oy);
-      ctx.lineTo(cx + ox, cy + oy - h);
-      ctx.lineTo(cx + ox + w, cy + oy);
+      ctx.moveTo(px - w, py);
+      ctx.lineTo(px, py - h);
+      ctx.lineTo(px - w * 0.12, py + 2.5);
       ctx.closePath();
+      ctx.fillStyle = lit;
       ctx.fill();
+
+      // Center mid-tone facet
+      ctx.beginPath();
+      ctx.moveTo(px - w * 0.12, py + 2.5);
+      ctx.lineTo(px, py - h);
+      ctx.lineTo(px + w * 0.35, py + 2);
+      ctx.closePath();
+      ctx.fillStyle = mid;
+      ctx.fill();
+
+      // Right shaded facet
+      ctx.beginPath();
+      ctx.moveTo(px + w * 0.35, py + 2);
+      ctx.lineTo(px, py - h);
+      ctx.lineTo(px + w, py - 0.5);
+      ctx.closePath();
+      ctx.fillStyle = shade;
+      ctx.fill();
+
+      // Crisp specular ridge spine
+      ctx.beginPath();
+      ctx.moveTo(px, py - h);
+      ctx.lineTo(px - w * 0.12, py + 2.5);
+      ctx.strokeStyle = tipGlow;
+      ctx.lineWidth = 0.9;
       ctx.stroke();
     };
-    drawShard(-6, 12, 6, 22, "#4c1d95");
-    drawShard(6, 13, 6.5, 18, "#5b21b6");
-    drawShard(0, 14, 5, 13, "#7c3aed");
-    ctx.restore();
-  } else if (tile.terrain === "trench") {
-    // Bioluminescent swaying kelp fronds
-    ctx.save();
-    ctx.fillStyle = "rgba(52, 211, 153, 0.2)";
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + 8, 17, 9, 0, 0, Math.PI * 2);
-    ctx.fill();
 
-    const sway = reducedMotion ? 0 : Math.sin(tSec * 2.1 + h2 * 6) * 4;
-    const fronds = [
-      { ox: -7, h: 22, color: "#10b981" },
-      { ox: 0, h: 26, color: "#34d399" },
-      { ox: 7, h: 20, color: "#6ee7b7" },
-    ];
-    for (const f of fronds) {
-      ctx.strokeStyle = f.color;
-      ctx.lineWidth = 2.6;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(cx + f.ox, cy + 12);
-      ctx.quadraticCurveTo(cx + f.ox + sway * 0.6, cy + 12 - f.h * 0.5, cx + f.ox + sway, cy + 12 - f.h);
-      ctx.stroke();
-
-      ctx.fillStyle = "#a7f3d0";
-      ctx.beginPath();
-      ctx.arc(cx + f.ox + sway, cy + 12 - f.h, 2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
+    // Back-left smaller peak
+    drawFacetedPeak(cx - 11, cy + 6, 9, 16, "#7c6ba8", "#4c3e75", "#251d42", "rgba(233,213,255,0.5)");
+    // Back-right crystal spire
+    drawFacetedPeak(cx + 11, cy + 7, 8, 15, "#8b78b8", "#554582", "#261e45", "rgba(233,213,255,0.45)");
+    // Tall primary central mountain/crystal peak
+    drawFacetedPeak(cx - 1, cy + 9, 12.5, 24, "#a78bfa", "#6d52b8", "#2d2154", "rgba(245,235,255,0.75)");
+    return;
   }
+
+  // Kelp Trench: recessed shaded basin + swaying layered kelp fronds
+  ctx.save();
+  ctx.fillStyle = "rgba(3, 18, 20, 0.52)";
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 6, 17, 8.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const sway = reducedMotion ? 0 : Math.sin(t * 1.9 + tile.x * 1.3 + tile.y) * 3.4;
+  const fronds = [
+    { ox: -10, h: 17, w: 3.2, color: "#10b981" },
+    { ox: -3, h: 23, w: 3.8, color: "#34d399" },
+    { ox: 4, h: 21, w: 3.4, color: "#059669" },
+    { ox: 10, h: 15, w: 2.8, color: "#6ee7b7" },
+  ];
+  for (let i = 0; i < fronds.length; i++) {
+    const f = fronds[i];
+    const localSway = sway * (0.7 + i * 0.14);
+    ctx.beginPath();
+    ctx.moveTo(cx + f.ox, cy + 9);
+    ctx.quadraticCurveTo(
+      cx + f.ox + localSway * 0.6 - 2,
+      cy + 9 - f.h * 0.55,
+      cx + f.ox + localSway,
+      cy + 9 - f.h,
+    );
+    ctx.strokeStyle = f.color;
+    ctx.lineWidth = f.w;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // Glowing bioluminescent kelp tip
+    ctx.fillStyle = "rgba(167, 243, 208, 0.8)";
+    ctx.beginPath();
+    ctx.arc(cx + f.ox + localSway, cy + 9 - f.h, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
-function drawProceduralBuilding(
+/**
+ * Draws solid 2.5D shaded structures with grounded drop shadows, metallic surfaces,
+ * translucent glass domes, and tier level indicators.
+ */
+function drawStructure25D(
   ctx: CanvasRenderingContext2D,
   type: BuildingType,
   level: number,
-  connected: boolean,
   cx: number,
   cy: number,
-  scale: number,
-  tSec: number,
+  connected: boolean,
+  t: number,
   reducedMotion: boolean,
+  spawnScale: number,
 ) {
-  const accent = BUILDING_DEFS[type].accentColor;
   ctx.save();
   ctx.translate(cx, cy);
-  ctx.scale(scale, scale);
+  if (spawnScale !== 1) ctx.scale(spawnScale, spawnScale);
 
-  const ringAlpha = connected ? 0.95 : 0.4;
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(t * 2.8);
+
+  // Grounded elliptical contact shadow beneath every structure
+  if (type !== "pipeline") {
+    drawDropShadow(ctx, 0, 5, type === "arcology" || type === "command" ? 19 : 16, 9, 0.5);
+  } else {
+    drawDropShadow(ctx, 0, 3, 9, 5, 0.38);
+  }
 
   switch (type) {
     case "command": {
-      // Base hub
-      ctx.fillStyle = "#082f49";
-      ctx.strokeStyle = "#22d3ee";
-      ctx.lineWidth = 2.6;
+      // Metallic octagonal Command Nexus base
+      const baseGrad = ctx.createLinearGradient(-16, -6, 16, 12);
+      baseGrad.addColorStop(0, "#64748b");
+      baseGrad.addColorStop(0.5, "#334155");
+      baseGrad.addColorStop(1, "#0f172a");
+      ctx.fillStyle = baseGrad;
       ctx.beginPath();
-      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.ellipse(0, 6, 18, 9.5, 0, 0, Math.PI * 2);
       ctx.fill();
+
+      // Upper metallic deck
+      const deckGrad = ctx.createLinearGradient(-15, -10, 15, 6);
+      deckGrad.addColorStop(0, "#94a3b8");
+      deckGrad.addColorStop(0.55, "#475569");
+      deckGrad.addColorStop(1, "#1e293b");
+      ctx.fillStyle = deckGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 1, 15.5, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Translucent cyan command cupola
+      const domeGrad = ctx.createRadialGradient(-4, -8, 1, 0, -3, 12);
+      domeGrad.addColorStop(0, "rgba(186, 250, 255, 0.92)");
+      domeGrad.addColorStop(0.45, "rgba(34, 211, 238, 0.65)");
+      domeGrad.addColorStop(1, "rgba(8, 51, 68, 0.9)");
+      ctx.fillStyle = domeGrad;
+      ctx.beginPath();
+      ctx.arc(0, -1, 10.5, Math.PI, 0);
+      ctx.ellipse(0, -1, 10.5, 4.5, 0, 0, Math.PI);
+      ctx.fill();
+
+      // Central telemetry antenna spire
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -11);
+      ctx.lineTo(0, -21);
       ctx.stroke();
 
-      // Inner pressurized dome glow
-      ctx.fillStyle = "rgba(14, 165, 233, 0.35)";
-      ctx.strokeStyle = "#67e8f9";
-      ctx.lineWidth = 1.5;
+      ctx.fillStyle = `rgba(103, 232, 249, ${0.75 + pulse * 0.25})`;
       ctx.beginPath();
-      ctx.arc(0, 0, 14, 0, Math.PI * 2);
+      ctx.arc(0, -22, 2.8, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
-
-      // Pulsing core
-      const coreR = reducedMotion ? 6.5 : 6 + Math.sin(tSec * 3.2) * 1.2;
-      ctx.fillStyle = "#a5f3fc";
-      ctx.beginPath();
-      ctx.arc(0, 0, coreR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Rotating sonar ring
-      if (!reducedMotion) {
-        ctx.save();
-        ctx.rotate(tSec * 0.7);
-        ctx.strokeStyle = "rgba(103, 232, 249, 0.55)";
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([5, 6]);
-        ctx.beginPath();
-        ctx.arc(0, 0, 18.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
       break;
     }
 
     case "dome": {
-      ctx.fillStyle = "#0b2c47";
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
+      // Metallic collar foundation
+      const collar = ctx.createLinearGradient(-15, 0, 15, 9);
+      collar.addColorStop(0, "#7c93ad");
+      collar.addColorStop(0.55, "#334155");
+      collar.addColorStop(1, "#0f172a");
+      ctx.fillStyle = collar;
       ctx.beginPath();
-      ctx.arc(0, 2, 19, 0, Math.PI * 2);
+      ctx.ellipse(0, 5.5, 15.5, 8, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1;
 
-      // Glass hemisphere
-      const domeGrad = ctx.createLinearGradient(0, -16, 0, 8);
-      domeGrad.addColorStop(0, "rgba(125, 211, 252, 0.65)");
-      domeGrad.addColorStop(1, "rgba(14, 165, 233, 0.18)");
-      ctx.fillStyle = domeGrad;
-      ctx.strokeStyle = "#7dd3fc";
-      ctx.lineWidth = 1.4;
+      // Warm interior city core visible inside translucent glass dome
+      const inner = ctx.createRadialGradient(0, 2, 1, 0, 2, 11);
+      inner.addColorStop(0, "rgba(254, 240, 138, 0.65)");
+      inner.addColorStop(0.6, "rgba(56, 189, 248, 0.35)");
+      inner.addColorStop(1, "rgba(12, 74, 110, 0.85)");
+      ctx.fillStyle = inner;
       ctx.beginPath();
-      ctx.arc(0, 4, 15, Math.PI, 0);
-      ctx.closePath();
+      ctx.ellipse(0, 3, 12.5, 6, 0, 0, Math.PI * 2);
       ctx.fill();
+
+      // Translucent pressurized glass hemisphere
+      const glass = ctx.createRadialGradient(-5, -8, 1.5, 0, -1, 16);
+      glass.addColorStop(0, "rgba(224, 242, 254, 0.88)");
+      glass.addColorStop(0.4, "rgba(56, 189, 248, 0.42)");
+      glass.addColorStop(0.85, "rgba(14, 116, 144, 0.55)");
+      glass.addColorStop(1, "rgba(7, 45, 72, 0.78)");
+      ctx.fillStyle = glass;
+      ctx.beginPath();
+      ctx.arc(0, 3, 14, Math.PI, 0);
+      ctx.ellipse(0, 3, 14, 5.5, 0, 0, Math.PI);
+      ctx.fill();
+
+      // Structural dome ribs & specular highlight
+      ctx.strokeStyle = "rgba(186, 230, 253, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 6.5, 13.5, 0, Math.PI, 0);
       ctx.stroke();
 
-      // Warm habitat interior lights
-      ctx.fillStyle = "#fde68a";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.arc(-6, 0, 2.5, 0, Math.PI * 2);
-      ctx.arc(3, -2, 2.9, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = "#67e8f9";
+      ctx.arc(-4.5, -3.5, 5.5, Math.PI * 1.05, Math.PI * 1.52);
+      ctx.stroke();
+      break;
+    }
+
+    case "farm": {
+      // Metallic base ring
+      const base = ctx.createLinearGradient(-15, 0, 15, 9);
+      base.addColorStop(0, "#5c7a7c");
+      base.addColorStop(0.55, "#1e3a3d");
+      base.addColorStop(1, "#091b1f");
+      ctx.fillStyle = base;
       ctx.beginPath();
-      ctx.arc(8, 2, 2, 0, Math.PI * 2);
+      ctx.ellipse(0, 5.5, 15.5, 8, 0, 0, Math.PI * 2);
       ctx.fill();
+
+      // Lush glowing green bio-beds inside the glass
+      ctx.fillStyle = "#065f46";
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 12.5, 5.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#34d399";
+      for (const ox of [-5.5, 0, 5.5]) {
+        ctx.beginPath();
+        ctx.ellipse(ox, 1.5, 2.4, 4.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Translucent bio-farm dome
+      const glass = ctx.createRadialGradient(-5, -7, 1, 0, 0, 15);
+      glass.addColorStop(0, "rgba(209, 250, 229, 0.78)");
+      glass.addColorStop(0.45, "rgba(52, 211, 153, 0.36)");
+      glass.addColorStop(1, "rgba(6, 78, 59, 0.65)");
+      ctx.fillStyle = glass;
+      ctx.beginPath();
+      ctx.arc(0, 3, 13.8, Math.PI, 0);
+      ctx.ellipse(0, 3, 13.8, 5.2, 0, 0, Math.PI);
+      ctx.fill();
+
+      // Curved glass highlight
+      ctx.strokeStyle = "rgba(236, 253, 245, 0.62)";
+      ctx.lineWidth = 1.5;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(-4.5, -3, 5, Math.PI * 1.05, Math.PI * 1.55);
+      ctx.stroke();
       break;
     }
 
     case "thermal": {
-      drawRoundedRect(ctx, -17, -15, 34, 30, 8);
-      ctx.fillStyle = "#2c1509";
-      ctx.fill();
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-
-      ctx.fillStyle = "rgba(249, 115, 22, 0.35)";
-      ctx.strokeStyle = "#fdba74";
-      ctx.lineWidth = 1.4;
+      // Industrial metallic reactor chassis (3D isometric-style block)
+      // Left lit wall
       ctx.beginPath();
-      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.moveTo(-14, 4);
+      ctx.lineTo(0, 10);
+      ctx.lineTo(0, -3);
+      ctx.lineTo(-14, -8);
+      ctx.closePath();
+      ctx.fillStyle = "#64748b";
       ctx.fill();
-      ctx.stroke();
 
-      // Lightning bolt
-      ctx.fillStyle = "#fbbf24";
+      // Right shaded wall
       ctx.beginPath();
-      ctx.moveTo(1, -9);
-      ctx.lineTo(-5, 1);
-      ctx.lineTo(0, 1);
-      ctx.lineTo(-2, 9);
-      ctx.lineTo(6, -1);
-      ctx.lineTo(1, -1);
+      ctx.moveTo(0, 10);
+      ctx.lineTo(14, 4);
+      ctx.lineTo(14, -8);
+      ctx.lineTo(0, -3);
+      ctx.closePath();
+      ctx.fillStyle = "#1e293b";
+      ctx.fill();
+
+      // Top metallic roof
+      ctx.beginPath();
+      ctx.moveTo(0, -13);
+      ctx.lineTo(14, -8);
+      ctx.lineTo(0, -3);
+      ctx.lineTo(-14, -8);
+      ctx.closePath();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fill();
+
+      // Dual cylindrical thermal stacks
+      for (const sx of [-5.5, 4.5]) {
+        const stackGrad = ctx.createLinearGradient(sx - 3, 0, sx + 3, 0);
+        stackGrad.addColorStop(0, "#cbd5e1");
+        stackGrad.addColorStop(0.6, "#475569");
+        stackGrad.addColorStop(1, "#0f172a");
+        ctx.fillStyle = stackGrad;
+        ctx.fillRect(sx - 2.6, -18, 5.2, 11);
+        ctx.fillStyle = "#fb923c";
+        ctx.beginPath();
+        ctx.ellipse(sx, -18, 2.6, 1.1, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Glowing orange furnace core slit on front-left face
+      ctx.fillStyle = `rgba(251, 146, 60, ${0.75 + pulse * 0.25})`;
+      ctx.beginPath();
+      ctx.moveTo(-10, -2);
+      ctx.lineTo(-3, 1);
+      ctx.lineTo(-3, 4.5);
+      ctx.lineTo(-10, 1.5);
       ctx.closePath();
       ctx.fill();
       break;
     }
 
     case "harvester": {
-      ctx.fillStyle = "#1e1538";
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
+      // Metallic octagonal extraction platform
+      const plat = ctx.createLinearGradient(-15, 0, 15, 8);
+      plat.addColorStop(0, "#818cf8");
+      plat.addColorStop(0.3, "#475569");
+      plat.addColorStop(1, "#1e1b4b");
+      ctx.fillStyle = plat;
       ctx.beginPath();
-      ctx.moveTo(0, -18);
-      ctx.lineTo(17, -5);
-      ctx.lineTo(13, 15);
-      ctx.lineTo(-13, 15);
-      ctx.lineTo(-17, -5);
+      ctx.ellipse(0, 5.5, 14.5, 7.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Amethyst ore hopper
+      ctx.fillStyle = "#a78bfa";
+      ctx.beginPath();
+      ctx.moveTo(-9, 3);
+      ctx.lineTo(-4, -5);
+      ctx.lineTo(1, 3);
       ctx.closePath();
       ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1;
 
-      ctx.fillStyle = "rgba(167, 139, 250, 0.55)";
-      ctx.strokeStyle = "#ddd6fe";
-      ctx.lineWidth = 1.3;
+      // Articulated metallic drill derrick frame
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(0, -10);
-      ctx.lineTo(9, 1);
-      ctx.lineTo(0, 11);
-      ctx.lineTo(-9, 1);
-      ctx.closePath();
-      ctx.fill();
+      ctx.moveTo(-7, 4);
+      ctx.lineTo(0, -17);
+      ctx.lineTo(8, 4);
+      ctx.moveTo(-4, -6);
+      ctx.lineTo(4, -6);
       ctx.stroke();
 
-      ctx.fillStyle = "#f5f3ff";
+      // Rotating laser-drill core tip
+      const drillY = reducedMotion ? 1 : Math.sin(t * 6) * 1.4;
+      ctx.strokeStyle = "#c4b5fd";
+      ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.arc(0, 1, 3, 0, Math.PI * 2);
-      ctx.fill();
-      break;
-    }
-
-    case "farm": {
-      drawRoundedRect(ctx, -18, -16, 36, 32, 11);
-      ctx.fillStyle = "#062c22";
-      ctx.fill();
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
+      ctx.moveTo(0, -14);
+      ctx.lineTo(0, 3 + drillY);
       ctx.stroke();
-      ctx.globalAlpha = 1;
 
-      const sway = reducedMotion ? 0 : Math.sin(tSec * 2.5) * 2.2;
-      const lines = [-7, 0, 7];
-      lines.forEach((ox, idx) => {
-        ctx.strokeStyle = idx === 1 ? "#6ee7b7" : "#34d399";
-        ctx.lineWidth = 2.6;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(ox, 10);
-        ctx.quadraticCurveTo(ox + sway * 0.5, 0, ox + sway, -10);
-        ctx.stroke();
-      });
+      ctx.fillStyle = "#e9d5ff";
+      ctx.beginPath();
+      ctx.arc(0, -17, 2.3, 0, Math.PI * 2);
+      ctx.fill();
       break;
     }
 
     case "pipeline": {
-      ctx.fillStyle = "#083344";
-      ctx.strokeStyle = "#2dd4bf";
-      ctx.lineWidth = 2.2;
+      // Raised metallic junction manifold
+      const hub = ctx.createRadialGradient(-2, -2, 1, 0, 0, 9);
+      hub.addColorStop(0, "#e2e8f0");
+      hub.addColorStop(0.55, "#475569");
+      hub.addColorStop(1, "#0f172a");
+      ctx.fillStyle = hub;
       ctx.beginPath();
-      ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
+      ctx.ellipse(0, 1.5, 8.5, 5.2, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
 
-      ctx.fillStyle = "#5eead4";
+      ctx.fillStyle = connected ? "#2dd4bf" : "#64748b";
       ctx.beginPath();
-      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.ellipse(0, 0.5, 4, 2.4, 0, 0, Math.PI * 2);
       ctx.fill();
       break;
     }
 
     case "plaza": {
-      ctx.fillStyle = "#2d1025";
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
+      // Terraced metallic promenade
+      ctx.fillStyle = "#334155";
       ctx.beginPath();
-      ctx.arc(0, 0, 19, 0, Math.PI * 2);
+      ctx.ellipse(0, 5.5, 16, 8.2, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-
-      ctx.fillStyle = "rgba(244, 114, 182, 0.32)";
-      ctx.strokeStyle = "#fbcfe8";
-      ctx.lineWidth = 1.4;
+      ctx.fillStyle = "#64748b";
       ctx.beginPath();
-      ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
+      ctx.ellipse(0, 2.5, 13, 6.4, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
 
-      const dots: Array<[number, number, string]> = [
-        [0, -7, "#fbcfe8"],
-        [-6, 4, "#67e8f9"],
-        [6, 4, "#fde68a"],
-      ];
-      for (const [dx, dy, c] of dots) {
-        ctx.fillStyle = c;
-        ctx.beginPath();
-        ctx.arc(dx, dy, 2.6, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      // Bioluminescent pink-cyan fountain canopy
+      const glow = ctx.createRadialGradient(0, -4, 1, 0, -2, 13);
+      glow.addColorStop(0, "rgba(249, 168, 212, 0.92)");
+      glow.addColorStop(0.55, "rgba(244, 114, 182, 0.5)");
+      glow.addColorStop(1, "rgba(157, 23, 77, 0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, -3, 12, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#f9a8d4";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.ellipse(0, -3, 8.5, 3.8, 0, 0, Math.PI * 2);
+      ctx.stroke();
       break;
     }
 
     case "spire": {
-      ctx.fillStyle = "#171e42";
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.2;
+      // Pedestal
+      ctx.fillStyle = "#334155";
       ctx.beginPath();
-      ctx.moveTo(0, -21);
-      ctx.lineTo(15, 14);
-      ctx.lineTo(-15, 14);
+      ctx.ellipse(0, 6, 13, 6.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tall faceted metallic-glass research tower (lit left, shaded right)
+      ctx.beginPath();
+      ctx.moveTo(-7, 5);
+      ctx.lineTo(0, -23);
+      ctx.lineTo(0, 7);
       ctx.closePath();
+      ctx.fillStyle = "#a5b4fc";
       ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1;
 
-      ctx.strokeStyle = "#a5b4fc";
-      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(0, -16);
-      ctx.lineTo(0, 12);
-      ctx.stroke();
-
-      ctx.fillStyle = "#e0e7ff";
-      ctx.beginPath();
-      ctx.arc(0, -11, 3.8, 0, Math.PI * 2);
+      ctx.moveTo(0, 7);
+      ctx.lineTo(0, -23);
+      ctx.lineTo(7, 5);
+      ctx.closePath();
+      ctx.fillStyle = "#312e81";
       ctx.fill();
+
+      // Floating telemetry ring
+      ctx.strokeStyle = `rgba(165, 180, 252, ${0.65 + pulse * 0.35})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(0, -12, 9.5, 3.6, 0, 0, Math.PI * 2);
+      ctx.stroke();
       break;
     }
 
     case "arcology": {
-      ctx.fillStyle = "#2b2109";
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = ringAlpha;
-      ctx.lineWidth = 2.6;
+      // Monumental titanium-gold megadome base
+      const base = ctx.createLinearGradient(-18, 0, 18, 10);
+      base.addColorStop(0, "#fcd34d");
+      base.addColorStop(0.45, "#92400e");
+      base.addColorStop(1, "#291808");
+      ctx.fillStyle = base;
       ctx.beginPath();
-      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.ellipse(0, 6, 18.5, 9.5, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1;
 
-      ctx.fillStyle = "rgba(251, 191, 36, 0.32)";
+      // Golden translucent megadome
+      const dome = ctx.createRadialGradient(-5, -10, 2, 0, -2, 18);
+      dome.addColorStop(0, "rgba(254, 249, 195, 0.92)");
+      dome.addColorStop(0.45, "rgba(251, 191, 36, 0.55)");
+      dome.addColorStop(1, "rgba(120, 53, 15, 0.85)");
+      ctx.fillStyle = dome;
+      ctx.beginPath();
+      ctx.arc(0, 2, 16, Math.PI, 0);
+      ctx.ellipse(0, 2, 16, 6.2, 0, 0, Math.PI);
+      ctx.fill();
+
+      // Upper golden crown ring
       ctx.strokeStyle = "#fde68a";
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.arc(0, 0, 14, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.ellipse(0, -6, 9, 3.5, 0, 0, Math.PI * 2);
       ctx.stroke();
-
-      ctx.fillStyle = "#fef08a";
-      ctx.beginPath();
-      ctx.arc(0, -1, 5, 0, Math.PI * 2);
-      ctx.fill();
       break;
     }
   }
 
-  // Level pips
-  if (type !== "pipeline") {
-    for (let i = 0; i < level; i++) {
-      const px = (i - (level - 1) / 2) * 7;
-      ctx.fillStyle = "#fde68a";
-      ctx.strokeStyle = "#040b16";
-      ctx.lineWidth = 1;
+  // Upgrade tier pips (for level 2–3)
+  if (level > 1 && type !== "pipeline") {
+    for (let p = 0; p < level; p++) {
+      const px = (p - (level - 1) / 2) * 5.2;
+      ctx.fillStyle = "#fde047";
       ctx.beginPath();
-      ctx.arc(px, 21, 2.5, 0, Math.PI * 2);
+      ctx.arc(px, 14, 1.8, 0, Math.PI * 2);
       ctx.fill();
-      ctx.stroke();
     }
   }
 
-  // Disconnected warning badge
+  // Unlinked warning dot
   if (!connected && type !== "command") {
     ctx.fillStyle = "#fb7185";
-    ctx.strokeStyle = "#040b16";
-    ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.arc(17, -15, 4.2, 0, Math.PI * 2);
+    ctx.arc(13, -12, 3, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = "#090f1d";
+    ctx.lineWidth = 1.2;
     ctx.stroke();
   }
 
   ctx.restore();
 }
 
-function getBuildingYieldTag(tile: SeabedTile, connected: boolean): { text: string; color: string } | null {
+function getBuildingYieldTag(
+  tile: SeabedTile,
+  connected: boolean,
+  networkBonusPct: number,
+): { text: string; color: string } | null {
   const b = tile.building;
   if (!b || b.type === "pipeline") return null;
   const def = BUILDING_DEFS[b.type];
   const levelMult = 1 + (b.level - 1) * 0.65;
-  const netMult = connected && b.type !== "command" ? 1.25 : 1;
-  const terrainMult =
-    def.preferredTerrain && tile.terrain === def.preferredTerrain
-      ? (def.terrainBonusMultiplier ?? 1)
-      : 1;
+  const netMult = connected && b.type !== "command" ? 1 + networkBonusPct / 100 : 1;
+  const hasTerrain = def.preferredTerrain && tile.terrain === def.preferredTerrain;
+  const terrainMult = hasTerrain ? (def.terrainBonusMultiplier ?? 1) : 1;
 
-  if (b.type === "thermal" && def.baseRates.energy) {
-    return { text: `+${(def.baseRates.energy * levelMult * netMult * terrainMult).toFixed(0)}⚡`, color: "#fdba74" };
-  }
-  if (b.type === "harvester" && def.baseRates.minerals) {
-    return { text: `+${(def.baseRates.minerals * levelMult * netMult * terrainMult).toFixed(0)}💎`, color: "#d8b4fe" };
-  }
-  if (b.type === "farm" && def.baseRates.oxygen) {
-    return { text: `+${(def.baseRates.oxygen * levelMult * netMult * terrainMult).toFixed(0)} O₂`, color: "#6ee7b7" };
-  }
-  if ((b.type === "dome" || b.type === "arcology") && def.popCapacity) {
+  if (b.type === "dome" || b.type === "arcology") {
     return { text: `+${Math.round(def.popCapacity * levelMult)} Pop`, color: "#7dd3fc" };
   }
+  if (b.type === "thermal" && def.baseRates.energy) {
+    const val = def.baseRates.energy * levelMult * netMult * terrainMult;
+    return { text: `+${val.toFixed(0)}⚡`, color: "#fdba74" };
+  }
+  if (b.type === "harvester" && def.baseRates.minerals) {
+    const val = def.baseRates.minerals * levelMult * netMult * terrainMult;
+    return { text: `+${val.toFixed(0)}💎`, color: "#c4b5fd" };
+  }
+  if (b.type === "farm" && def.baseRates.oxygen) {
+    const val = def.baseRates.oxygen * levelMult * netMult * terrainMult;
+    return { text: `+${val.toFixed(0)} O₂`, color: "#6ee7b7" };
+  }
   if (b.type === "spire" && def.baseRates.credits) {
-    return { text: `+${(def.baseRates.credits * levelMult * netMult).toFixed(0)}◈`, color: "#fde68a" };
+    const val = def.baseRates.credits * levelMult * netMult;
+    return { text: `+${val.toFixed(0)}◈`, color: "#fcd34d" };
   }
   if (b.type === "plaza") {
-    return { text: `+${Math.round(def.happinessBonus * levelMult)}% Joy`, color: "#fbcfe8" };
+    return { text: `+${def.happinessBonus}% Joy`, color: "#f9a8d4" };
+  }
+  if (b.type === "command") {
+    return { text: "NEXUS", color: "#67e8f9" };
   }
   return null;
 }
@@ -640,48 +809,37 @@ export function SeabedMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [nodeFilter, setNodeFilter] = useState<TerrainType | "all_nodes" | null>(null);
-  const [hoveredTile, setHoveredTile] = useState<{ x: number; y: number } | null>(null);
-  const [zoomDisplay, setZoomDisplay] = useState<number>(100);
+  const [nodeFilter, setNodeFilter] = useState<"all" | Exclude<TerrainType, "plain">>("all");
+  const [showYields, setShowYields] = useState(true);
+  const [hoveredCoord, setHoveredCoord] = useState<{ x: number; y: number } | null>(null);
+  const [zoomDisplay, setZoomDisplay] = useState(100);
 
-  // Camera state stored in ref for silky 60fps rAF interpolation
-  const mapCenter = useMemo(() => getMapCenterWorld(HEX_RADIUS), []);
-  const cameraRef = useRef({
-    x: mapCenter.x,
-    y: mapCenter.y,
-    zoom: 1,
-    targetX: mapCenter.x,
-    targetY: mapCenter.y,
-    targetZoom: 1,
-    initialized: false,
-  });
-
-  // Latest props ref for rAF loop
-  const renderDataRef = useRef({
+  // Latest props ref for zero-rebind 60fps requestAnimationFrame loop
+  const propsRef = useRef({
     state,
     connectedIndices,
     selectedTool,
     selectedTile,
     recommendedTile,
     particles,
-    shaking,
     surgeActive,
     nodeFilter,
-    hoveredTile,
+    showYields,
+    hoveredCoord,
   });
 
   useEffect(() => {
-    renderDataRef.current = {
+    propsRef.current = {
       state,
       connectedIndices,
       selectedTool,
       selectedTile,
       recommendedTile,
       particles,
-      shaking,
       surgeActive,
       nodeFilter,
-      hoveredTile,
+      showYields,
+      hoveredCoord,
     };
   }, [
     state,
@@ -690,34 +848,45 @@ export function SeabedMap({
     selectedTile,
     recommendedTile,
     particles,
-    shaking,
     surgeActive,
     nodeFilter,
-    hoveredTile,
+    showYields,
+    hoveredCoord,
   ]);
 
-  const clampCamera = useCallback(
-    (cx: number, cy: number) => {
-      const boundX = 440;
-      const boundY = 390;
-      return {
-        x: Math.max(mapCenter.x - boundX, Math.min(mapCenter.x + boundX, cx)),
-        y: Math.max(mapCenter.y - boundY, Math.min(mapCenter.y + boundY, cy)),
-      };
-    },
-    [mapCenter],
-  );
+  const mapCenter = useMemo(() => getMapCenterWorld(HEX_RADIUS), []);
+
+  // Camera state (world coords at viewport center + zoom, with smooth interpolation)
+  const cameraRef = useRef({
+    x: mapCenter.x,
+    y: mapCenter.y,
+    zoom: 1.15,
+    targetX: mapCenter.x,
+    targetY: mapCenter.y,
+    targetZoom: 1.15,
+    initialized: false,
+  });
 
   const computeDefaultZoom = useCallback(() => {
     const el = containerRef.current;
-    if (!el) return 0.95;
-    const rect = el.getBoundingClientRect();
-    // Fit the unlocked 6x6–10x10 hex map comfortably between top & bottom floating HUD
-    const usableH = Math.max(260, rect.height - 230);
-    const usableW = Math.max(260, rect.width - 24);
-    const fit = Math.min(usableW / 740, usableH / 640);
-    return Math.max(MIN_ZOOM, Math.min(1.25, fit));
+    if (!el) return 1.1;
+    const w = el.clientWidth || 800;
+    const h = el.clientHeight || 600;
+    const fitW = w / 680;
+    const fitH = (h - 190) / 560;
+    return Math.max(0.85, Math.min(1.45, Math.min(fitW, fitH) * 1.18));
   }, []);
+
+  const clampCamera = useCallback(
+    (x: number, y: number, zoom: number) => {
+      const z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+      const maxOffset = 480;
+      const cx = Math.max(mapCenter.x - maxOffset, Math.min(mapCenter.x + maxOffset, x));
+      const cy = Math.max(mapCenter.y - maxOffset, Math.min(mapCenter.y + maxOffset, y));
+      return { x: cx, y: cy, zoom: z };
+    },
+    [mapCenter.x, mapCenter.y],
+  );
 
   const handleResetView = useCallback(() => {
     const z = computeDefaultZoom();
@@ -725,27 +894,24 @@ export function SeabedMap({
     cameraRef.current.targetY = mapCenter.y;
     cameraRef.current.targetZoom = z;
     setZoomDisplay(Math.round(z * 100));
-  }, [computeDefaultZoom, mapCenter]);
+  }, [computeDefaultZoom, mapCenter.x, mapCenter.y]);
 
   const applyZoomAtScreenPoint = useCallback(
-    (nextZoomRaw: number, screenX: number, screenY: number) => {
+    (nextZoom: number, screenX: number, screenY: number) => {
       const el = containerRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
       const cam = cameraRef.current;
-      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoomRaw));
-
-      // Cursor-centered inverse matrix zoom
+      const clampedZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
       const worldX = (screenX - rect.width / 2) / cam.targetZoom + cam.targetX;
       const worldY = (screenY - rect.height / 2) / cam.targetZoom + cam.targetY;
-      const rawCamX = worldX - (screenX - rect.width / 2) / nextZoom;
-      const rawCamY = worldY - (screenY - rect.height / 2) / nextZoom;
-      const clamped = clampCamera(rawCamX, rawCamY);
-
-      cam.targetZoom = nextZoom;
+      const newCamX = worldX - (screenX - rect.width / 2) / clampedZoom;
+      const newCamY = worldY - (screenY - rect.height / 2) / clampedZoom;
+      const clamped = clampCamera(newCamX, newCamY, clampedZoom);
       cam.targetX = clamped.x;
       cam.targetY = clamped.y;
-      setZoomDisplay(Math.round(nextZoom * 100));
+      cam.targetZoom = clamped.zoom;
+      setZoomDisplay(Math.round(clamped.zoom * 100));
     },
     [clampCamera],
   );
@@ -760,19 +926,21 @@ export function SeabedMap({
     [applyZoomAtScreenPoint],
   );
 
-  // Live resource node counts within unlocked perimeter
+  // Live resource node counts within unlocked territory
   const nodeCounts = useMemo(() => {
+    const unlockedSet = getUnlockedTileSet(state);
     let vents = 0;
     let ridges = 0;
     let trenches = 0;
-    for (const t of state.tiles) {
-      if (!isTileUnlocked(t.x, t.y, state.sectorTier)) continue;
+    for (let i = 0; i < state.tiles.length; i++) {
+      if (!unlockedSet.has(i)) continue;
+      const t = state.tiles[i];
       if (t.terrain === "vent") vents++;
       else if (t.terrain === "ridge") ridges++;
       else if (t.terrain === "trench") trenches++;
     }
-    return { vents, ridges, trenches };
-  }, [state.tiles, state.sectorTier]);
+    return { vents, ridges, trenches, unlockedCount: unlockedSet.size };
+  }, [state]);
 
   // Pointer drag + pinch zoom state
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -799,7 +967,7 @@ export function SeabedMap({
     return worldToGrid(wx, wy, HEX_RADIUS);
   }, []);
 
-  // Native non-passive wheel listener for smooth cursor-centered zoom
+  // Native non-passive wheel listener for cursor-centered zoom
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -815,7 +983,7 @@ export function SeabedMap({
     return () => canvas.removeEventListener("wheel", onWheel);
   }, [applyZoomAtScreenPoint]);
 
-  // Main HiDPI ResizeObserver + requestAnimationFrame rendering loop
+  // Main HiDPI ResizeObserver + 60fps requestAnimationFrame rendering loop
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
@@ -835,7 +1003,7 @@ export function SeabedMap({
       const rect = container.getBoundingClientRect();
       cssW = Math.max(1, rect.width);
       cssH = Math.max(1, rect.height);
-      const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.round(cssW * dpr);
       canvas.height = Math.round(cssH * dpr);
       canvas.style.width = `${cssW}px`;
@@ -859,512 +1027,642 @@ export function SeabedMap({
     const ro = new ResizeObserver(resize);
     ro.observe(container);
 
-    // Procedural ambient plankton motes
-    const motes = Array.from({ length: 34 }, (_, i) => ({
+    // Pre-compute world positions for all 100 hex tiles once (zero per-frame trig)
+    const tilePositions = Array.from({ length: GRID_SIZE * GRID_SIZE }, (_, idx) => {
+      const x = idx % GRID_SIZE;
+      const y = Math.floor(idx / GRID_SIZE);
+      return gridToWorld(x, y, HEX_RADIUS);
+    });
+
+    // Ambient abyssal bioluminescent motes
+    const motes = Array.from({ length: 28 }, (_, i) => ({
       x: tileHash(i, 3, 7) * 1400 - 300,
       y: tileHash(i, 9, 13) * 1200 - 250,
-      r: 1.1 + tileHash(i, 5, 11) * 1.8,
-      speed: 6 + tileHash(i, 2, 19) * 10,
+      r: 1.0 + tileHash(i, 5, 11) * 1.6,
+      speed: 5 + tileHash(i, 2, 19) * 8,
       phase: tileHash(i, 8, 23) * Math.PI * 2,
     }));
 
     let rafId = 0;
-    const render = (tsMs: number) => {
-      const tSec = tsMs / 1000;
-      const nowMs = Date.now();
-      const data = renderDataRef.current;
-      const cam = cameraRef.current;
 
-      // Smooth camera interpolation
+    const render = (nowMs: number) => {
+      const t = nowMs / 1000;
+      const cam = cameraRef.current;
       const lerp = reducedMotion ? 1 : 0.18;
       cam.x += (cam.targetX - cam.x) * lerp;
       cam.y += (cam.targetY - cam.y) * lerp;
       cam.zoom += (cam.targetZoom - cam.zoom) * lerp;
 
-      // 1. Abyssal ocean background
+      const {
+        state: curState,
+        connectedIndices: curConnected,
+        selectedTile: curSelected,
+        recommendedTile: curRecommended,
+        particles: curParticles,
+        surgeActive: curSurge,
+        nodeFilter: curFilter,
+        showYields: curShowYields,
+        hoveredCoord: curHover,
+      } = propsRef.current;
+
+      const unlockedSet = getUnlockedTileSet(curState);
+      const hasConduits = curState.unlockedTechs.includes("pressure_conduits");
+      const networkBonusPct = hasConduits ? 40 : 25;
+
+      // 1. Atmospheric deep-sea background with top-left directional ambient wash
       const bgGrad = ctx.createRadialGradient(
-        cssW * 0.5,
-        cssH * 0.45,
-        20,
-        cssW * 0.5,
-        cssH * 0.5,
-        Math.max(cssW, cssH) * 0.78,
+        cssW * 0.34,
+        cssH * 0.24,
+        30,
+        cssW * 0.52,
+        cssH * 0.55,
+        Math.max(cssW, cssH) * 0.9,
       );
-      if (data.surgeActive) {
-        bgGrad.addColorStop(0, "#173459");
-        bgGrad.addColorStop(0.55, "#07182f");
-        bgGrad.addColorStop(1, "#030914");
-      } else {
-        bgGrad.addColorStop(0, "#0b2442");
-        bgGrad.addColorStop(0.6, "#051226");
-        bgGrad.addColorStop(1, "#020710");
-      }
+      bgGrad.addColorStop(0, curSurge ? "#12293e" : "#0b2036");
+      bgGrad.addColorStop(0.55, "#06111f");
+      bgGrad.addColorStop(1, "#02060d");
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, cssW, cssH);
 
-      // Camera transform + optional micro screen-shake
-      const shakeX = data.shaking && !reducedMotion ? (Math.random() - 0.5) * 6 : 0;
-      const shakeY = data.shaking && !reducedMotion ? (Math.random() - 0.5) * 6 : 0;
-
+      // Apply camera transform
       ctx.save();
-      ctx.translate(cssW / 2 + shakeX, cssH / 2 + shakeY);
+      ctx.translate(cssW / 2, cssH / 2);
       ctx.scale(cam.zoom, cam.zoom);
       ctx.translate(-cam.x, -cam.y);
 
-      // Ambient drifting bioluminescent motes
-      ctx.save();
-      for (const m of motes) {
-        const my = reducedMotion ? m.y : m.y - ((tSec * m.speed) % 450);
-        const mx = reducedMotion ? m.x : m.x + Math.sin(tSec * 0.7 + m.phase) * 14;
-        ctx.fillStyle = "rgba(103, 232, 249, 0.16)";
-        ctx.beginPath();
-        ctx.arc(mx, my, m.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-
-      const preferredTerrain =
-        data.selectedTool !== "inspect" && data.selectedTool !== "demolish"
-          ? BUILDING_DEFS[data.selectedTool].preferredTerrain
-          : undefined;
-
-      // 2. Layered hexagonal biomes & procedural props
-      for (let i = 0; i < data.state.tiles.length; i++) {
-        const tile = data.state.tiles[i];
-        const unlocked = isTileUnlocked(tile.x, tile.y, data.state.sectorTier);
-        const center = gridToWorld(tile.x, tile.y, HEX_RADIUS);
-        const isFiltered =
-          unlocked &&
-          tile.terrain !== "plain" &&
-          (data.nodeFilter === "all_nodes" || data.nodeFilter === tile.terrain);
-
-        drawProceduralBiome(ctx, tile, center.x, center.y, unlocked, isFiltered, tSec, reducedMotion);
-
-        // Preferred terrain 2x badge
-        if (unlocked && !tile.building && preferredTerrain && tile.terrain === preferredTerrain) {
-          ctx.save();
-          traceHexPath(ctx, center.x, center.y, HEX_RADIUS - 3);
-          ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
-          ctx.lineWidth = 2;
-          ctx.stroke();
-
-          drawRoundedRect(ctx, center.x + 8, center.y - 26, 22, 13, 4);
-          ctx.fillStyle = "#fbbf24";
-          ctx.fill();
-          ctx.fillStyle = "#040b16";
-          ctx.font = "bold 9px sans-serif";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText("2×", center.x + 19, center.y - 19.5);
-          ctx.restore();
-        }
-
-        // Filtered node sonar pulse
-        if (isFiltered && !reducedMotion) {
-          const p = (tSec * 0.9 + tile.x * 0.13) % 1;
-          ctx.save();
-          ctx.strokeStyle =
-            tile.terrain !== "plain" ? NODE_COLORS[tile.terrain] : "#22d3ee";
-          ctx.globalAlpha = 1 - p;
-          ctx.lineWidth = 2;
+      // 2. Subtle seabed ambient motes
+      if (!reducedMotion) {
+        ctx.fillStyle = "rgba(125, 211, 252, 0.13)";
+        for (const m of motes) {
+          const my = m.y - ((t * m.speed) % 900);
+          const wrappedY = my < -250 ? my + 900 : my;
+          const mx = m.x + Math.sin(t * 0.5 + m.phase) * 14;
           ctx.beginPath();
-          ctx.arc(center.x, center.y, 14 + p * 22, 0, Math.PI * 2);
+          ctx.arc(mx, wrappedY, m.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      const fogTileSprite = getFogTileSprite();
+
+      // 3. Batched 2.5D Hex Slab Pass (painter's order: top row to bottom row)
+      for (let i = 0; i < curState.tiles.length; i++) {
+        const tile = curState.tiles[i];
+        const pos = tilePositions[i];
+        const unlocked = unlockedSet.has(i);
+
+        if (unlocked) {
+          const variant = (tile.x * 7 + tile.y * 13) & 3;
+          const sprite = getTileSprite(tile.terrain, variant);
+          if (sprite) {
+            ctx.drawImage(
+              sprite,
+              pos.x - TILE_SPRITE_ANCHOR_X,
+              pos.y - TILE_SPRITE_ANCHOR_Y,
+              TILE_SPRITE_W,
+              TILE_SPRITE_H,
+            );
+          }
+
+          // Subtle node-filter tint when user filters vents/ridges/trenches
+          if (curFilter !== "all" && tile.terrain === curFilter) {
+            const c = NODE_COLORS[curFilter];
+            traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS - 1.5);
+            ctx.fillStyle = `${c}28`;
+            ctx.fill();
+            ctx.strokeStyle = `${c}aa`;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+        } else if (fogTileSprite) {
+          ctx.drawImage(
+            fogTileSprite,
+            pos.x - TILE_SPRITE_ANCHOR_X,
+            pos.y - TILE_SPRITE_ANCHOR_Y,
+            TILE_SPRITE_W,
+            TILE_SPRITE_H,
+          );
+        }
+      }
+
+      // 4. Thin semi-transparent ribbon territory borders along outer edges of unlocked territory
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let i = 0; i < curState.tiles.length; i++) {
+        if (!unlockedSet.has(i)) continue;
+        const tile = curState.tiles[i];
+        const pos = tilePositions[i];
+        const corners = getHexCorners(pos.x, pos.y, HEX_RADIUS - 1.2);
+        const { q, r } = gridToAxial(tile.x, tile.y);
+
+        for (let edge = 0; edge < 6; edge++) {
+          const dir = AXIAL_EDGE_NEIGHBORS[edge];
+          const nb = axialToGrid(q + dir.q, r + dir.r);
+          const nbIdx = nb.y * GRID_SIZE + nb.x;
+          const nbUnlocked =
+            nb.x >= 0 &&
+            nb.y >= 0 &&
+            nb.x < GRID_SIZE &&
+            nb.y < GRID_SIZE &&
+            unlockedSet.has(nbIdx);
+          if (nbUnlocked) continue;
+
+          const p1 = corners[edge];
+          const p2 = corners[(edge + 1) % 6];
+
+          // Soft wide semi-transparent ribbon glow
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.strokeStyle = curSurge
+            ? "rgba(251, 191, 36, 0.32)"
+            : "rgba(56, 189, 248, 0.30)";
+          ctx.lineWidth = 4.2;
           ctx.stroke();
+
+          // Crisp thin inner ribbon highlight
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.strokeStyle = curSurge
+            ? "rgba(253, 224, 71, 0.72)"
+            : "rgba(186, 230, 253, 0.65)";
+          ctx.lineWidth = 1.15;
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+
+      // 5. Raised Metallic Conduits for Pipelines connecting adjacent buildings
+      ctx.save();
+      ctx.lineCap = "round";
+      for (let i = 0; i < curState.tiles.length; i++) {
+        const tile = curState.tiles[i];
+        if (!tile.building || !unlockedSet.has(i)) continue;
+        const p1 = tilePositions[i];
+
+        const neighbors = [
+          { nx: tile.x + 1, ny: tile.y },
+          { nx: tile.x, ny: tile.y + 1 },
+        ];
+        for (const { nx, ny } of neighbors) {
+          if (nx >= GRID_SIZE || ny >= GRID_SIZE) continue;
+          const nIdx = ny * GRID_SIZE + nx;
+          if (!unlockedSet.has(nIdx)) continue;
+          const nb = curState.tiles[nIdx];
+          if (!nb?.building) continue;
+          const p2 = tilePositions[nIdx];
+          const isLinked = curConnected.has(i) && curConnected.has(nIdx);
+
+          // Grounded conduit drop shadow
+          ctx.beginPath();
+          ctx.moveTo(p1.x + 2, p1.y + 5.5);
+          ctx.lineTo(p2.x + 2, p2.y + 5.5);
+          ctx.strokeStyle = "rgba(2, 6, 14, 0.55)";
+          ctx.lineWidth = 6.2;
+          ctx.stroke();
+
+          // Dark metallic outer pipe casing
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y + 2);
+          ctx.lineTo(p2.x, p2.y + 2);
+          ctx.strokeStyle = "#1e293b";
+          ctx.lineWidth = 5.4;
+          ctx.stroke();
+
+          // Mid steel body
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y + 1.5);
+          ctx.lineTo(p2.x, p2.y + 1.5);
+          ctx.strokeStyle = "#64748b";
+          ctx.lineWidth = 3.2;
+          ctx.stroke();
+
+          // Top-left metallic specular ridge
+          ctx.beginPath();
+          ctx.moveTo(p1.x - 0.6, p1.y + 0.6);
+          ctx.lineTo(p2.x - 0.6, p2.y + 0.6);
+          ctx.strokeStyle = "rgba(226, 232, 240, 0.55)";
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+
+          // Energy flow pulse inside connected conduits
+          if (isLinked && !reducedMotion) {
+            const frac = (t * 0.7 + (tile.x + tile.y) * 0.19) % 1;
+            const px = p1.x + (p2.x - p1.x) * frac;
+            const py = p1.y + 1.5 + (p2.y - p1.y) * frac;
+            ctx.fillStyle = curSurge ? "#fde047" : "#5eead4";
+            ctx.beginPath();
+            ctx.arc(px, py, 2.1, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+      ctx.restore();
+
+      // 6. Solid 2.5D Terrain Props & Structures (painter's order by row)
+      const nowEpoch = Date.now();
+      for (let i = 0; i < curState.tiles.length; i++) {
+        const tile = curState.tiles[i];
+        if (!unlockedSet.has(i)) continue;
+        const pos = tilePositions[i];
+        const isNodeHighlighted = curFilter !== "all" && tile.terrain === curFilter;
+
+        drawTerrainProps25D(ctx, tile, pos.x, pos.y, t, reducedMotion, isNodeHighlighted);
+
+        if (tile.building) {
+          const age = Math.max(0, nowEpoch - tile.building.builtAt);
+          let spawnScale = 1;
+          if (!reducedMotion && age < 320) {
+            const u = age / 320;
+            spawnScale = u < 0.65 ? 0.55 + (u / 0.65) * 0.56 : 1.11 - ((u - 0.65) / 0.35) * 0.11;
+          }
+          drawStructure25D(
+            ctx,
+            tile.building.type,
+            tile.building.level,
+            pos.x,
+            pos.y,
+            curConnected.has(i),
+            t,
+            reducedMotion,
+            spawnScale,
+          );
+        }
+      }
+
+      // 7. Soft, Muted Fog-of-War Cloud Layers over unexplored outer hexes (NO padlocks)
+      for (let i = 0; i < curState.tiles.length; i++) {
+        if (unlockedSet.has(i)) continue;
+        const tile = curState.tiles[i];
+        const pos = tilePositions[i];
+        const frontier = isFrontierTile(curState, tile.x, tile.y);
+        const cloudVariant = (tile.x * 5 + tile.y * 11) % 3;
+        const cloudSprite = getFogCloudSprite(cloudVariant);
+
+        if (cloudSprite) {
+          const driftX = reducedMotion
+            ? 0
+            : Math.sin(t * 0.22 + tile.x * 0.9 + tile.y * 0.6) * 5.5;
+          const driftY = reducedMotion
+            ? 0
+            : Math.cos(t * 0.18 + tile.y * 1.1 + tile.x * 0.4) * 3.5;
+
+          ctx.save();
+          // Frontier fog is slightly thinner to hint that it can be surveyed next
+          ctx.globalAlpha = frontier ? 0.68 : 0.94;
+          const scale = frontier ? 0.88 : 1.06;
+          const drawSize = CLOUD_SPRITE_SIZE * scale;
+          ctx.drawImage(
+            cloudSprite,
+            pos.x - drawSize / 2 + driftX,
+            pos.y - drawSize / 2 + driftY,
+            drawSize,
+            drawSize,
+          );
           ctx.restore();
         }
-      }
 
-      // 3. Glowing Territory Outline around unlocked sector perimeter
-      ctx.save();
-      ctx.strokeStyle = data.surgeActive ? "rgba(251, 191, 36, 0.85)" : "rgba(34, 211, 238, 0.72)";
-      ctx.lineWidth = 2.6;
-      ctx.lineCap = "round";
-      ctx.shadowColor = data.surgeActive ? "#fbbf24" : "#22d3ee";
-      ctx.shadowBlur = 10;
-      ctx.beginPath();
-      for (const tile of data.state.tiles) {
-        if (!isTileUnlocked(tile.x, tile.y, data.state.sectorTier)) continue;
-        const { q, r } = gridToAxial(tile.x, tile.y);
-        const center = gridToWorld(tile.x, tile.y, HEX_RADIUS);
-        const corners = getHexCorners(center.x, center.y, HEX_RADIUS - 1);
-        for (let edge = 0; edge < 6; edge++) {
-          const nb = AXIAL_EDGE_NEIGHBORS[edge];
-          const nbGrid = axialToGrid(q + nb.q, r + nb.r);
-          const nbInBounds =
-            nbGrid.x >= 0 && nbGrid.y >= 0 && nbGrid.x < GRID_SIZE && nbGrid.y < GRID_SIZE;
-          const nbUnlocked =
-            nbInBounds && isTileUnlocked(nbGrid.x, nbGrid.y, data.state.sectorTier);
-          if (!nbUnlocked) {
-            const c1 = corners[edge];
-            const c2 = corners[(edge + 1) % 6];
-            ctx.moveTo(c1.x, c1.y);
-            ctx.lineTo(c2.x, c2.y);
-          }
+        // Subtle mist highlight on hoverable frontier hex
+        if (frontier && curHover && curHover.x === tile.x && curHover.y === tile.y) {
+          traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS - 1.5);
+          ctx.strokeStyle = "rgba(125, 211, 252, 0.55)";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
         }
       }
-      ctx.stroke();
-      ctx.restore();
 
-      // 4. Animated Pipeline / Network Conduits (matches 4-way engine BFS adjacency)
-      ctx.save();
-      for (let y = 0; y < GRID_SIZE; y++) {
-        for (let x = 0; x < GRID_SIZE; x++) {
-          const idx = y * GRID_SIZE + x;
-          const tile = data.state.tiles[idx];
-          if (!tile?.building) continue;
-          const p1 = gridToWorld(x, y, HEX_RADIUS);
-
-          const neighbors: Array<[number, number]> = [];
-          if (x + 1 < GRID_SIZE) neighbors.push([x + 1, y]);
-          if (y + 1 < GRID_SIZE) neighbors.push([x, y + 1]);
-
-          for (const [nx, ny] of neighbors) {
-            const nIdx = ny * GRID_SIZE + nx;
-            if (!data.state.tiles[nIdx]?.building) continue;
-            const p2 = gridToWorld(nx, ny, HEX_RADIUS);
-            const active = data.connectedIndices.has(idx) && data.connectedIndices.has(nIdx);
-
-            ctx.strokeStyle = active ? "#0e7490" : "#1e293b";
-            ctx.lineWidth = 6.5;
-            ctx.lineCap = "round";
-            ctx.beginPath();
-            ctx.moveTo(p1.x, p1.y);
-            ctx.lineTo(p2.x, p2.y);
-            ctx.stroke();
-
-            if (active) {
-              ctx.strokeStyle = data.surgeActive ? "#fbbf24" : "#22d3ee";
-              ctx.lineWidth = 2.4;
-              ctx.setLineDash([7, 7]);
-              ctx.lineDashOffset = reducedMotion ? 0 : -tSec * 26;
-              ctx.beginPath();
-              ctx.moveTo(p1.x, p1.y);
-              ctx.lineTo(p2.x, p2.y);
-              ctx.stroke();
-              ctx.setLineDash([]);
-            }
-          }
+      // 8. Hover, Recommended Onboarding, & Selection Highlights
+      if (curHover) {
+        const hIdx = curHover.y * GRID_SIZE + curHover.x;
+        if (unlockedSet.has(hIdx)) {
+          const pos = tilePositions[hIdx];
+          traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS - 1.4);
+          ctx.strokeStyle = "rgba(224, 242, 254, 0.55)";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
         }
       }
-      ctx.restore();
 
-      // 5. Procedural Buildings with spring spawn animation
-      for (let i = 0; i < data.state.tiles.length; i++) {
-        const tile = data.state.tiles[i];
-        if (!tile.building) continue;
-        const center = gridToWorld(tile.x, tile.y, HEX_RADIUS);
-        const connected = data.connectedIndices.has(i);
-        const ageMs = Math.max(0, nowMs - tile.building.builtAt);
-        let scale = 1;
-        if (!reducedMotion && ageMs < 340) {
-          const p = ageMs / 340;
-          // Overshoot spring curve
-          scale = 1 - Math.pow(1 - p, 3) * Math.cos(p * Math.PI * 1.4) * 0.55;
-        }
-        drawProceduralBuilding(
-          ctx,
-          tile.building.type,
-          tile.building.level,
-          connected,
-          center.x,
-          center.y,
-          scale,
-          tSec,
-          reducedMotion,
-        );
-      }
-
-      // 6. Hover, Diegetic Onboarding, and Animated Selection Highlights
-      if (data.hoveredTile) {
-        const hc = gridToWorld(data.hoveredTile.x, data.hoveredTile.y, HEX_RADIUS);
-        ctx.save();
-        traceHexPath(ctx, hc.x, hc.y, HEX_RADIUS - 2);
-        ctx.fillStyle = "rgba(56, 189, 248, 0.09)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(125, 211, 252, 0.65)";
-        ctx.lineWidth = 1.8;
+      if (curRecommended) {
+        const rIdx = curRecommended.y * GRID_SIZE + curRecommended.x;
+        const pos = tilePositions[rIdx];
+        const ping = reducedMotion ? 0.5 : (t * 0.9) % 1;
+        traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS * (0.76 + ping * 0.24));
+        ctx.strokeStyle = `rgba(34, 211, 238, ${(1 - ping) * 0.72})`;
+        ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.restore();
       }
 
-      if (data.recommendedTile) {
-        const rc = gridToWorld(data.recommendedTile.x, data.recommendedTile.y, HEX_RADIUS);
-        const p = reducedMotion ? 0.5 : (tSec * 1.1) % 1;
-        ctx.save();
-        traceHexPath(ctx, rc.x, rc.y, HEX_RADIUS - 2);
-        ctx.strokeStyle = "#22d3ee";
+      if (curSelected) {
+        const sIdx = curSelected.y * GRID_SIZE + curSelected.x;
+        const pos = tilePositions[sIdx];
+        const pulse = reducedMotion ? 1 : 0.72 + 0.28 * Math.sin(t * 4.5);
+        traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS - 1);
+        ctx.strokeStyle = `rgba(125, 211, 252, ${0.85 * pulse})`;
         ctx.lineWidth = 2.4;
         ctx.stroke();
-        ctx.strokeStyle = `rgba(34, 211, 238, ${1 - p})`;
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.arc(rc.x, rc.y, 14 + p * 24, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
+
+        // Corner reticle pips
+        const corners = getHexCorners(pos.x, pos.y, HEX_RADIUS - 1);
+        ctx.fillStyle = "#e0f2fe";
+        for (const c of corners) {
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, 1.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
 
-      if (data.selectedTile) {
-        const sc = gridToWorld(data.selectedTile.x, data.selectedTile.y, HEX_RADIUS);
-        const pulse = reducedMotion ? 2.6 : 2.2 + Math.sin(tSec * 5) * 0.8;
-        ctx.save();
-        traceHexPath(ctx, sc.x, sc.y, HEX_RADIUS - 1.5);
-        ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-        ctx.fill();
-        ctx.strokeStyle = "#67e8f9";
-        ctx.lineWidth = pulse;
-        ctx.shadowColor = "#22d3ee";
-        ctx.shadowBlur = 12;
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // 7. Floating Yield Indicators on active buildings
-      const showAllYields = cam.zoom >= 0.92;
-      for (let i = 0; i < data.state.tiles.length; i++) {
-        const tile = data.state.tiles[i];
-        if (!tile.building) continue;
-        const isFocus =
-          (data.selectedTile?.x === tile.x && data.selectedTile?.y === tile.y) ||
-          (data.hoveredTile?.x === tile.x && data.hoveredTile?.y === tile.y);
-        if (!showAllYields && !isFocus) continue;
-
-        const tag = getBuildingYieldTag(tile, data.connectedIndices.has(i));
-        if (!tag) continue;
-        const center = gridToWorld(tile.x, tile.y, HEX_RADIUS);
-        const bob = reducedMotion ? 0 : Math.sin(tSec * 2.2 + tile.x + tile.y) * 2;
-        const ty = center.y - 28 + bob;
-
-        ctx.save();
-        ctx.font = "700 9.5px ui-monospace, SFMono-Regular, monospace";
-        const tw = ctx.measureText(tag.text).width + 10;
-        drawRoundedRect(ctx, center.x - tw / 2, ty - 7, tw, 14, 5);
-        ctx.fillStyle = "rgba(4, 12, 24, 0.84)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.35)";
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-
-        ctx.fillStyle = tag.color;
+      // 9. Floating Yield Indicators (clean translucent badges above structures)
+      if (curShowYields && cam.zoom >= 0.78) {
+        ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(tag.text, center.x, ty + 0.5);
-        ctx.restore();
+
+        for (let i = 0; i < curState.tiles.length; i++) {
+          if (!unlockedSet.has(i)) continue;
+          const tile = curState.tiles[i];
+          if (!tile.building) continue;
+          const tag = getBuildingYieldTag(tile, curConnected.has(i), networkBonusPct);
+          if (!tag) continue;
+          const pos = tilePositions[i];
+          const bob = reducedMotion ? 0 : Math.sin(t * 1.9 + tile.x + tile.y) * 1.4;
+          const by = pos.y - 26 + bob;
+          const tw = ctx.measureText(tag.text).width + 10;
+
+          ctx.fillStyle = "rgba(4, 14, 28, 0.80)";
+          drawRoundedRect(ctx, pos.x - tw / 2, by - 7.5, tw, 15, 7.5);
+          ctx.fill();
+          ctx.strokeStyle = `${tag.color}55`;
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+
+          ctx.fillStyle = tag.color;
+          ctx.fillText(tag.text, pos.x, by + 0.5);
+        }
       }
 
-      // 8. Directional Particle Bursts & Floating Action Popups
-      for (const p of data.particles) {
-        const center = gridToWorld(p.x, p.y, HEX_RADIUS);
-        const age = Math.min(1, Math.max(0, (nowMs - (p.createdAt ?? nowMs)) / 920));
-        ctx.save();
-        ctx.globalAlpha = 1 - age;
-        ctx.strokeStyle = p.color;
-        ctx.lineWidth = 2.4;
-        ctx.beginPath();
-        ctx.arc(center.x, center.y, 12 + age * 34, 0, Math.PI * 2);
-        ctx.stroke();
+      // 10. Directional Particle Bursts & Floating Action Labels
+      if (curParticles.length > 0) {
+        ctx.font = "800 11px ui-sans-serif, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
 
-        // 6 directional sparks
-        for (let k = 0; k < 6; k++) {
-          const ang = (k * Math.PI) / 3 + 0.3;
-          const dist = 10 + age * 32;
-          ctx.fillStyle = p.color;
-          ctx.beginPath();
-          ctx.arc(center.x + Math.cos(ang) * dist, center.y + Math.sin(ang) * dist, 2.5 * (1 - age * 0.5), 0, Math.PI * 2);
-          ctx.fill();
-        }
+        for (const p of curParticles) {
+          const pIdx = p.y * GRID_SIZE + p.x;
+          const pos = tilePositions[pIdx] ?? gridToWorld(p.x, p.y, HEX_RADIUS);
+          const ageMs = p.createdAt ? Math.max(0, nowEpoch - p.createdAt) : 200;
+          const prog = Math.min(1, ageMs / 920);
+          const alpha = 1 - prog;
 
-        if (p.label) {
-          ctx.font = "800 12px sans-serif";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.lineWidth = 3.5;
-          ctx.strokeStyle = "#040b16";
-          ctx.strokeText(p.label, center.x, center.y - 16 - age * 28);
-          ctx.fillStyle = p.color;
-          ctx.fillText(p.label, center.x, center.y - 16 - age * 28);
+          if (!reducedMotion) {
+            for (let k = 0; k < 7; k++) {
+              const ang = (k / 7) * Math.PI * 2 + prog * 0.5;
+              const dist = 8 + prog * 28;
+              ctx.fillStyle = p.color;
+              ctx.globalAlpha = alpha * 0.85;
+              ctx.beginPath();
+              ctx.arc(
+                pos.x + Math.cos(ang) * dist,
+                pos.y - 6 + Math.sin(ang) * dist * 0.72,
+                2.2 * (1 - prog * 0.6),
+                0,
+                Math.PI * 2,
+              );
+              ctx.fill();
+            }
+          }
+
+          if (p.label) {
+            ctx.globalAlpha = alpha;
+            const ly = pos.y - 24 - prog * 26;
+            ctx.fillStyle = "rgba(3, 10, 22, 0.84)";
+            const lw = ctx.measureText(p.label).width + 12;
+            drawRoundedRect(ctx, pos.x - lw / 2, ly - 9, lw, 18, 9);
+            ctx.fill();
+            ctx.fillStyle = p.color;
+            ctx.fillText(p.label, pos.x, ly);
+          }
+          ctx.globalAlpha = 1;
         }
-        ctx.restore();
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(render);
+      rafId = window.requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
+    rafId = window.requestAnimationFrame(render);
+
     return () => {
-      cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [computeDefaultZoom, mapCenter]);
+  }, [computeDefaultZoom, mapCenter.x, mapCenter.y]);
 
-  const toggleFilter = (target: TerrainType | "all_nodes") => {
-    setNodeFilter((prev) => (prev === target ? null : target));
+  // Pointer handlers with drag-distance threshold & pinch zoom
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 1) {
+      gestureRef.current.dragging = true;
+      gestureRef.current.moved = false;
+      gestureRef.current.startX = e.clientX;
+      gestureRef.current.startY = e.clientY;
+      gestureRef.current.originCamX = cameraRef.current.targetX;
+      gestureRef.current.originCamY = cameraRef.current.targetY;
+    } else if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      gestureRef.current.pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      gestureRef.current.pinchZoom = cameraRef.current.targetZoom;
+      gestureRef.current.moved = true;
+    }
   };
 
-  const activeCoord = hoveredTile ?? selectedTile;
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (gestureRef.current.pinchDist > 10) {
+        const el = containerRef.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
+          const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
+          applyZoomAtScreenPoint(
+            gestureRef.current.pinchZoom * (dist / gestureRef.current.pinchDist),
+            midX,
+            midY,
+          );
+        }
+      }
+      return;
+    }
+
+    if (gestureRef.current.dragging) {
+      const dx = e.clientX - gestureRef.current.startX;
+      const dy = e.clientY - gestureRef.current.startY;
+      if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+        gestureRef.current.moved = true;
+      }
+      if (gestureRef.current.moved) {
+        const cam = cameraRef.current;
+        const clamped = clampCamera(
+          gestureRef.current.originCamX - dx / cam.targetZoom,
+          gestureRef.current.originCamY - dy / cam.targetZoom,
+          cam.targetZoom,
+        );
+        cam.targetX = clamped.x;
+        cam.targetY = clamped.y;
+      }
+      return;
+    }
+
+    const hit = screenToGridHit(e.clientX, e.clientY);
+    setHoveredCoord((prev) => {
+      if (!hit && !prev) return prev;
+      if (hit && prev && hit.x === prev.x && hit.y === prev.y) return prev;
+      return hit;
+    });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const wasMoved = gestureRef.current.moved;
+    const wasSingle = pointersRef.current.size <= 1;
+    pointersRef.current.delete(e.pointerId);
+
+    if (pointersRef.current.size === 0) {
+      gestureRef.current.dragging = false;
+      gestureRef.current.moved = false;
+      if (wasSingle && !wasMoved) {
+        const hit = screenToGridHit(e.clientX, e.clientY);
+        if (hit) {
+          onTileTap(hit.x, hit.y);
+        }
+      }
+    }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size === 0) {
+      gestureRef.current.dragging = false;
+      gestureRef.current.moved = false;
+    }
+  };
+
+  const activeCoord = hoveredCoord ?? selectedTile;
   const activeAxial = activeCoord ? gridToAxial(activeCoord.x, activeCoord.y) : null;
+  const activeFrontier = activeCoord
+    ? isFrontierTile(state, activeCoord.x, activeCoord.y)
+    : false;
+  const activeInSector = activeCoord
+    ? isTileUnlocked(activeCoord.x, activeCoord.y, state.sectorTier)
+    : false;
 
   return (
-    <div ref={containerRef} className="relative h-full w-full overflow-hidden select-none">
+    <div
+      ref={containerRef}
+      className={`relative h-full w-full overflow-hidden select-none ${
+        shaking ? "animate-micro-shake" : ""
+      }`}
+    >
       <canvas
         ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onPointerLeave={() => setHoveredCoord(null)}
         className="block h-full w-full cursor-grab touch-none active:cursor-grabbing"
-        aria-label="Abyssal Sanctuary interactive hexagonal seabed canvas"
-        onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-          if (pointersRef.current.size === 2) {
-            const pts = Array.from(pointersRef.current.values());
-            gestureRef.current.pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-            gestureRef.current.pinchZoom = cameraRef.current.targetZoom;
-            gestureRef.current.dragging = false;
-            gestureRef.current.moved = true;
-            return;
-          }
-
-          gestureRef.current = {
-            dragging: true,
-            moved: false,
-            startX: e.clientX,
-            startY: e.clientY,
-            originCamX: cameraRef.current.targetX,
-            originCamY: cameraRef.current.targetY,
-            pinchDist: 0,
-            pinchZoom: cameraRef.current.targetZoom,
-          };
-        }}
-        onPointerMove={(e) => {
-          if (pointersRef.current.has(e.pointerId)) {
-            pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-          }
-
-          // Pinch-to-zoom on touch devices
-          if (pointersRef.current.size === 2 && gestureRef.current.pinchDist > 0) {
-            const pts = Array.from(pointersRef.current.values());
-            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-            const rect = e.currentTarget.getBoundingClientRect();
-            const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
-            const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
-            const nextZoom = gestureRef.current.pinchZoom * (dist / gestureRef.current.pinchDist);
-            applyZoomAtScreenPoint(nextZoom, midX, midY);
-            return;
-          }
-
-          if (gestureRef.current.dragging) {
-            const dx = e.clientX - gestureRef.current.startX;
-            const dy = e.clientY - gestureRef.current.startY;
-            if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
-              gestureRef.current.moved = true;
-            }
-            if (gestureRef.current.moved) {
-              const z = cameraRef.current.zoom;
-              const clamped = clampCamera(
-                gestureRef.current.originCamX - dx / z,
-                gestureRef.current.originCamY - dy / z,
-              );
-              cameraRef.current.targetX = clamped.x;
-              cameraRef.current.targetY = clamped.y;
-            }
-            return;
-          }
-
-          // Hover hit-testing
-          const hit = screenToGridHit(e.clientX, e.clientY);
-          setHoveredTile((prev) =>
-            prev?.x === hit?.x && prev?.y === hit?.y ? prev : hit,
-          );
-        }}
-        onPointerUp={(e) => {
-          const wasDrag = gestureRef.current.moved;
-          const wasSingle = pointersRef.current.size <= 1;
-          pointersRef.current.delete(e.pointerId);
-          gestureRef.current.dragging = false;
-
-          if (!wasDrag && wasSingle) {
-            const hit = screenToGridHit(e.clientX, e.clientY);
-            if (hit) {
-              onTileTap(hit.x, hit.y);
-            }
-          }
-        }}
-        onPointerCancel={(e) => {
-          pointersRef.current.delete(e.pointerId);
-          gestureRef.current.dragging = false;
-        }}
-        onPointerLeave={() => {
-          if (!gestureRef.current.dragging) {
-            setHoveredTile(null);
-          }
-        }}
+        aria-label="Abyssal Sanctuary 2.5D hexagonal seabed map"
       />
 
-      {/* Floating Coordinate & Axial Readout (top-left below top HUD) */}
-      {activeCoord && activeAxial && (
-        <div className="pointer-events-none absolute top-[118px] left-3 z-20 flex items-center gap-1.5 rounded-xl border border-cyan-500/25 bg-[#040d1c]/75 px-2.5 py-1 font-mono text-[10px] font-semibold text-cyan-200 backdrop-blur-md sm:top-[114px]">
-          <Compass className="h-3 w-3 text-cyan-400" />
-          <span>{formatCoord(activeCoord.x, activeCoord.y)}</span>
-          <span className="text-slate-400">
-            ({activeAxial.q},{activeAxial.r})
-          </span>
-        </div>
-      )}
-
-      {/* Floating Camera Zoom & Resource Filter Controls (right edge) */}
-      <div className="absolute top-[118px] right-3 z-20 flex flex-col items-end gap-1.5 sm:top-[114px]">
-        <div className="flex items-center gap-1 rounded-xl border border-cyan-500/25 bg-[#040d1c]/80 p-1 shadow-lg backdrop-blur-md">
+      {/* FLOATING RIGHT-SIDE ZOOM & YIELD CONTROLS */}
+      <div className="pointer-events-auto absolute top-[124px] right-2.5 z-20 flex flex-col items-end gap-1.5 sm:right-4">
+        <div className="flex items-center gap-1 rounded-xl border border-cyan-500/25 bg-[#051226]/78 p-1 shadow-lg backdrop-blur-md">
           <button
             type="button"
-            onClick={() => handleZoomStep(0.25)}
-            aria-label="Zoom in map"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-200 transition hover:bg-slate-800 hover:text-white active:scale-95"
+            onClick={() => handleZoomStep(-0.22)}
+            aria-label="Zoom out"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 transition hover:bg-slate-800/80 hover:text-white active:scale-95"
           >
-            <ZoomIn className="h-4 w-4" />
+            <ZoomOut className="h-4 w-4" />
           </button>
-          <span className="min-w-[36px] text-center font-mono text-[10px] font-bold text-cyan-300">
+          <span className="min-w-[38px] text-center font-mono text-[10px] font-bold text-cyan-200">
             {zoomDisplay}%
           </span>
           <button
             type="button"
-            onClick={() => handleZoomStep(-0.25)}
-            aria-label="Zoom out map"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-200 transition hover:bg-slate-800 hover:text-white active:scale-95"
+            onClick={() => handleZoomStep(0.22)}
+            aria-label="Zoom in"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 transition hover:bg-slate-800/80 hover:text-white active:scale-95"
           >
-            <ZoomOut className="h-4 w-4" />
+            <ZoomIn className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={handleResetView}
-            aria-label="Center map view"
+            aria-label="Recenter map"
             title="Recenter camera"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-cyan-300 transition hover:bg-slate-800 active:scale-95"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-cyan-300 transition hover:bg-slate-800/80 hover:text-cyan-100 active:scale-95"
           >
             <LocateFixed className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Compact Node Overlay Filter Pills */}
-        <div className="flex flex-wrap justify-end gap-1 text-[10px] font-semibold">
+        <button
+          type="button"
+          onClick={() => setShowYields((v) => !v)}
+          title="Toggle floating yield indicators"
+          className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[10px] font-semibold shadow-md backdrop-blur-md transition active:scale-95 ${
+            showYields
+              ? "border-cyan-400/40 bg-cyan-950/75 text-cyan-200"
+              : "border-slate-700/60 bg-[#051226]/75 text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Layers className="h-3.5 w-3.5" />
+          <span>Yields</span>
+        </button>
+      </div>
+
+      {/* FLOATING LEFT-SIDE COORDINATE & RESOURCE-NODE FILTER PILLS */}
+      <div className="pointer-events-auto absolute top-[124px] left-2.5 z-20 flex flex-col items-start gap-1.5 sm:left-4">
+        <div className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/25 bg-[#051226]/78 px-2.5 py-1.5 font-mono text-[10px] text-cyan-200 shadow-lg backdrop-blur-md">
+          <Compass className="h-3.5 w-3.5 text-cyan-400" />
+          <span>
+            {activeCoord && activeAxial
+              ? `${formatCoord(activeCoord.x, activeCoord.y)} (${activeAxial.q},${activeAxial.r})${
+                  activeFrontier ? " · Frontier" : !activeInSector ? " · Deep Fog" : ""
+                }`
+              : `${nodeCounts.unlockedCount} Hexes · Drag / Tap Fog`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-700/60 bg-[#051226]/75 p-1 text-[10px] font-semibold shadow-md backdrop-blur-md">
           <button
             type="button"
-            onClick={() => toggleFilter("all_nodes")}
-            aria-label="Highlight all resource nodes"
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 backdrop-blur-md transition active:scale-95 ${
-              nodeFilter === "all_nodes"
-                ? "border-cyan-400 bg-cyan-500/30 text-cyan-100"
-                : "border-slate-700/80 bg-[#040d1c]/75 text-slate-300 hover:border-cyan-400/50"
+            onClick={() => setNodeFilter("all")}
+            className={`rounded-lg px-2 py-0.5 transition ${
+              nodeFilter === "all"
+                ? "bg-cyan-500/25 text-cyan-100"
+                : "text-slate-400 hover:text-slate-200"
             }`}
           >
-            <Layers className="h-3 w-3" />
-            Nodes
+            All
           </button>
           <button
             type="button"
-            onClick={() => toggleFilter("vent")}
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 backdrop-blur-md transition active:scale-95 ${
+            onClick={() => setNodeFilter(nodeFilter === "vent" ? "all" : "vent")}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition ${
               nodeFilter === "vent"
-                ? "border-orange-400 bg-orange-500/30 text-orange-100"
-                : "border-slate-700/80 bg-[#040d1c]/75 text-slate-300 hover:border-orange-400/50"
+                ? "bg-orange-500/25 text-orange-200"
+                : "text-slate-400 hover:text-orange-200"
             }`}
           >
             <span className="h-2 w-2 rounded-full bg-orange-400" />
@@ -1372,11 +1670,11 @@ export function SeabedMap({
           </button>
           <button
             type="button"
-            onClick={() => toggleFilter("ridge")}
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 backdrop-blur-md transition active:scale-95 ${
+            onClick={() => setNodeFilter(nodeFilter === "ridge" ? "all" : "ridge")}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition ${
               nodeFilter === "ridge"
-                ? "border-violet-400 bg-violet-500/30 text-violet-100"
-                : "border-slate-700/80 bg-[#040d1c]/75 text-slate-300 hover:border-violet-400/50"
+                ? "bg-violet-500/25 text-violet-200"
+                : "text-slate-400 hover:text-violet-200"
             }`}
           >
             <span className="h-2 w-2 rounded-full bg-violet-400" />
@@ -1384,11 +1682,11 @@ export function SeabedMap({
           </button>
           <button
             type="button"
-            onClick={() => toggleFilter("trench")}
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 backdrop-blur-md transition active:scale-95 ${
+            onClick={() => setNodeFilter(nodeFilter === "trench" ? "all" : "trench")}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition ${
               nodeFilter === "trench"
-                ? "border-emerald-400 bg-emerald-500/30 text-emerald-100"
-                : "border-slate-700/80 bg-[#040d1c]/75 text-slate-300 hover:border-emerald-400/50"
+                ? "bg-emerald-500/25 text-emerald-200"
+                : "text-slate-400 hover:text-emerald-200"
             }`}
           >
             <span className="h-2 w-2 rounded-full bg-emerald-400" />

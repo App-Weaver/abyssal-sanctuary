@@ -74,6 +74,7 @@ export interface GameSaveState {
   dailyDateKey: string | null;
   gridSize: number; // 10
   sectorTier: 1 | 2 | 3; // 1: 6x6 (2..7), 2: 8x8 (1..8), 3: 10x10 (0..9)
+  unlockedTiles?: number[]; // individual unlocked tile indices (starts with 3 tiles)
   tiles: SeabedTile[];
   resources: Resources;
   population: number;

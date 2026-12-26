@@ -1,14 +1,22 @@
 "use client";
 
 import React from "react";
-import { ArrowUpCircle, Expand, Lock, PlusCircle, Trash2, X } from "lucide-react";
+import { ArrowUpCircle, Compass, Expand, Lock, PlusCircle, Trash2, X } from "lucide-react";
 import {
   BUILDING_DEFS,
   MAX_BUILDING_LEVEL,
+  getTileUnlockCost,
   getUpgradeCost,
   isTileUnlocked,
 } from "@/lib/game/config";
-import { canAfford, getBuildingCost, tileIndex } from "@/lib/game/engine";
+import {
+  canAfford,
+  getBuildingCost,
+  getUnlockedTileSet,
+  isFrontierTile,
+  isTileExpanded,
+  tileIndex,
+} from "@/lib/game/engine";
 import type {
   EconomySnapshot,
   GameSaveState,
@@ -59,6 +67,7 @@ interface MapDetailCardProps {
   economy: EconomySnapshot;
   disabled: boolean;
   onQuickBuild: (x: number, y: number, type: PlaceableBuildingType) => void;
+  onUnlockTile: (x: number, y: number) => void;
   onUpgrade: () => void;
   onDemolish: () => void;
   onOpenExpand: () => void;
@@ -71,25 +80,75 @@ export function MapDetailCard({
   economy,
   disabled,
   onQuickBuild,
+  onUnlockTile,
   onUpgrade,
   onDemolish,
   onOpenExpand,
   onDismiss,
 }: MapDetailCardProps) {
-  const unlocked = isTileUnlocked(tile.x, tile.y, state.sectorTier);
+  const inSectorBounds = isTileUnlocked(tile.x, tile.y, state.sectorTier);
+  const unlocked = isTileExpanded(state, tile.x, tile.y);
+  const frontier = isFrontierTile(state, tile.x, tile.y);
+  const unlockedCount = getUnlockedTileSet(state).size;
+  const unlockCost = getTileUnlockCost(unlockedCount);
+  const canUnlockHex = !disabled && frontier && canAfford(state.resources, unlockCost);
   const coord = formatCoord(tile.x, tile.y);
   const terrainMeta = TERRAIN_INFO[tile.terrain];
 
   if (!unlocked) {
+    if (inSectorBounds) {
+      return (
+        <div className="animate-sheet-up flex items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-[#091c34]/88 px-3 py-1.5 text-xs backdrop-blur-md">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 font-bold text-cyan-100">
+              <Compass className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+              <span>Unexplored Hex · {coord}</span>
+              {frontier && (
+                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+                  Frontier
+                </span>
+              )}
+            </div>
+            <div className="truncate text-[11px] text-slate-300">
+              {frontier
+                ? `Clear fog-of-war to survey & build here (${unlockedCount} hexes claimed).`
+                : "Expand an adjacent frontier hex first to reach this sector."}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {frontier && (
+              <button
+                type="button"
+                disabled={!canUnlockHex}
+                onClick={() => onUnlockTile(tile.x, tile.y)}
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-cyan-400 px-2.5 text-[11px] font-bold text-slate-950 transition hover:bg-cyan-300 active:scale-95 disabled:bg-slate-800 disabled:text-slate-500"
+              >
+                <Compass className="h-3.5 w-3.5" />
+                Survey · 💎{unlockCost.minerals ?? 0} ◈{unlockCost.credits ?? 0}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Close details"
+              className="flex h-[38px] w-[32px] items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="animate-sheet-up flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-[#0a1c34]/85 px-3 py-1.5 text-xs backdrop-blur-md">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-bold text-amber-200">
             <Lock className="h-3.5 w-3.5 shrink-0" />
-            <span>Locked Sector · {coord}</span>
+            <span>Deep Fog Sector · {coord}</span>
           </div>
           <div className="truncate text-[11px] text-slate-400">
-            Expand your sanctuary perimeter to access outer seabed nodes.
+            Expand your sanctuary perimeter to survey outer abyssal depths.
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">

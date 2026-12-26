@@ -2,16 +2,19 @@ import {
   BUILDING_DEFS,
   DAILY_SPRINT_MS,
   GRID_SIZE,
+  INITIAL_UNLOCKED_COORDS,
   MAX_BUILDING_LEVEL,
   MILESTONES,
   SECTOR_TIERS,
   SURGE_COOLDOWN_MS,
   SURGE_DURATION_MS,
   TECH_TREE,
+  getTileUnlockCost,
   getUpgradeCost,
   isTileUnlocked,
 } from "./config";
 import { createSeededRng } from "./date";
+import { AXIAL_EDGE_NEIGHBORS, axialToGrid, gridToAxial } from "./hex";
 import type {
   AbyssalEventState,
   EconomySnapshot,
@@ -33,6 +36,54 @@ const COMMAND_Y = 4;
 
 export function tileIndex(x: number, y: number): number {
   return y * GRID_SIZE + x;
+}
+
+export function getUnlockedTileSet(state: Pick<GameSaveState, "sectorTier" | "unlockedTiles">): Set<number> {
+  if (Array.isArray(state.unlockedTiles) && state.unlockedTiles.length > 0) {
+    return new Set(state.unlockedTiles);
+  }
+  const set = new Set<number>();
+  for (let y = 0; y < GRID_SIZE; y++) {
+    for (let x = 0; x < GRID_SIZE; x++) {
+      if (isTileUnlocked(x, y, state.sectorTier)) {
+        set.add(tileIndex(x, y));
+      }
+    }
+  }
+  return set;
+}
+
+export function isTileExpanded(
+  state: Pick<GameSaveState, "sectorTier" | "unlockedTiles">,
+  x: number,
+  y: number,
+): boolean {
+  if (x < 0 || y < 0 || x >= GRID_SIZE || y >= GRID_SIZE) return false;
+  if (Array.isArray(state.unlockedTiles) && state.unlockedTiles.length > 0) {
+    return state.unlockedTiles.includes(tileIndex(x, y));
+  }
+  return isTileUnlocked(x, y, state.sectorTier);
+}
+
+export function isFrontierTile(
+  state: Pick<GameSaveState, "sectorTier" | "unlockedTiles">,
+  x: number,
+  y: number,
+): boolean {
+  if (x < 0 || y < 0 || x >= GRID_SIZE || y >= GRID_SIZE) return false;
+  if (!isTileUnlocked(x, y, state.sectorTier)) return false;
+  const unlockedSet = getUnlockedTileSet(state);
+  if (unlockedSet.has(tileIndex(x, y))) return false;
+
+  const { q, r } = gridToAxial(x, y);
+  for (const dir of AXIAL_EDGE_NEIGHBORS) {
+    const nb = axialToGrid(q + dir.q, r + dir.r);
+    if (nb.x < 0 || nb.y < 0 || nb.x >= GRID_SIZE || nb.y >= GRID_SIZE) continue;
+    if (unlockedSet.has(tileIndex(nb.x, nb.y))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createDefaultMeta(): MetaProgress {
@@ -128,6 +179,7 @@ export function createInitialSaveState(
     dailyDateKey: mode === "daily" ? dailyDateKey : null,
     gridSize: GRID_SIZE,
     sectorTier: 1,
+    unlockedTiles: INITIAL_UNLOCKED_COORDS.map((c) => tileIndex(c.x, c.y)),
     tiles,
     resources:
       mode === "daily"
@@ -179,11 +231,13 @@ export function spendResources(resources: Resources, cost: Partial<Resources>): 
 export function computeConnectedTiles(
   tiles: SeabedTile[],
   sectorTier: 1 | 2 | 3,
+  unlockedTiles?: number[],
 ): Set<number> {
   const connected = new Set<number>();
   const startIdx = tileIndex(COMMAND_X, COMMAND_Y);
   if (!tiles[startIdx]?.building) return connected;
 
+  const unlockedSet = getUnlockedTileSet({ sectorTier, unlockedTiles });
   const queue: number[] = [startIdx];
   connected.add(startIdx);
 
@@ -203,8 +257,8 @@ export function computeConnectedTiles(
       const nx = cx + dx;
       const ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= GRID_SIZE || ny >= GRID_SIZE) continue;
-      if (!isTileUnlocked(nx, ny, sectorTier)) continue;
       const nIdx = tileIndex(nx, ny);
+      if (!unlockedSet.has(nIdx)) continue;
       if (connected.has(nIdx)) continue;
       if (tiles[nIdx]?.building) {
         connected.add(nIdx);
@@ -220,7 +274,7 @@ export function computeEconomy(
   state: GameSaveState,
   now: number = Date.now(),
 ): EconomySnapshot {
-  const connectedIndices = computeConnectedTiles(state.tiles, state.sectorTier);
+  const connectedIndices = computeConnectedTiles(state.tiles, state.sectorTier, state.unlockedTiles);
   const hasConduits = state.unlockedTechs.includes("pressure_conduits");
   const hasAlgae = state.unlockedTechs.includes("bioluminescent_algae");
   const hasDrills = state.unlockedTechs.includes("deep_core_drills");
@@ -525,8 +579,8 @@ export function placeBuilding(
   type: PlaceableBuildingType,
   now: number = Date.now(),
 ): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
-  if (!isTileUnlocked(x, y, state.sectorTier)) {
-    return { ok: false, reason: "Sector locked — expand to build here." };
+  if (!isTileExpanded(state, x, y)) {
+    return { ok: false, reason: "Unexplored seabed — unlock this hex first." };
   }
   const idx = tileIndex(x, y);
   const tile = state.tiles[idx];
@@ -658,6 +712,47 @@ export function researchTech(
   };
 }
 
+export function unlockTile(
+  state: GameSaveState,
+  x: number,
+  y: number,
+): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
+  if (x < 0 || y < 0 || x >= GRID_SIZE || y >= GRID_SIZE) {
+    return { ok: false, reason: "Out of bounds." };
+  }
+  if (!isTileUnlocked(x, y, state.sectorTier)) {
+    return { ok: false, reason: `Expand to Sector ${state.sectorTier + 1} to survey outer depths.` };
+  }
+  const unlockedSet = getUnlockedTileSet(state);
+  const idx = tileIndex(x, y);
+  if (unlockedSet.has(idx)) {
+    return { ok: false, reason: "Hex already explored." };
+  }
+  if (!isFrontierTile(state, x, y)) {
+    return { ok: false, reason: "Must border an explored hex." };
+  }
+  const cost = getTileUnlockCost(unlockedSet.size);
+  if (!canAfford(state.resources, cost)) {
+    return { ok: false, reason: "Not enough Minerals or Bio-Credits." };
+  }
+
+  const nextUnlocked = Array.from(unlockedSet);
+  nextUnlocked.push(idx);
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      unlockedTiles: nextUnlocked,
+      resources: spendResources(state.resources, cost),
+      meta: {
+        ...state.meta,
+        totalExpansions: state.meta.totalExpansions + 1,
+      },
+    },
+  };
+}
+
 export function expandSector(
   state: GameSaveState,
 ): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
@@ -768,7 +863,7 @@ export function getRecommendedTile(
       (t) =>
         !t.building &&
         t.terrain === preferred &&
-        isTileUnlocked(t.x, t.y, state.sectorTier) &&
+        isTileExpanded(state, t.x, t.y) &&
         Math.abs(t.x - COMMAND_X) + Math.abs(t.y - COMMAND_Y) <= 2,
     );
     if (match) return { x: match.x, y: match.y };
@@ -776,7 +871,7 @@ export function getRecommendedTile(
   const adj = state.tiles.find(
     (t) =>
       !t.building &&
-      isTileUnlocked(t.x, t.y, state.sectorTier) &&
+      isTileExpanded(state, t.x, t.y) &&
       Math.abs(t.x - COMMAND_X) + Math.abs(t.y - COMMAND_Y) === 1,
   );
   return adj ? { x: adj.x, y: adj.y } : null;
@@ -789,12 +884,27 @@ export function sanitizeSaveState(raw: unknown): GameSaveState | null {
   if (!obj.resources || typeof obj.resources.oxygen !== "number") return null;
 
   const sectorTier = obj.sectorTier === 2 || obj.sectorTier === 3 ? obj.sectorTier : 1;
+  const maxIdx = GRID_SIZE * GRID_SIZE - 1;
+  const sanitizedUnlocked =
+    Array.isArray(obj.unlockedTiles) && obj.unlockedTiles.length > 0
+      ? Array.from(
+          new Set(
+            obj.unlockedTiles.filter(
+              (n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= maxIdx,
+            ),
+          ),
+        )
+      : undefined;
+
   return {
     version: SAVE_VERSION,
     mode: obj.mode === "daily" ? "daily" : "sanctuary",
     dailyDateKey: typeof obj.dailyDateKey === "string" ? obj.dailyDateKey : null,
     gridSize: GRID_SIZE,
     sectorTier,
+    ...(sanitizedUnlocked && sanitizedUnlocked.length > 0
+      ? { unlockedTiles: sanitizedUnlocked }
+      : {}),
     tiles: obj.tiles,
     resources: {
       oxygen: Number.isFinite(obj.resources.oxygen) ? obj.resources.oxygen : 100,
