@@ -23,8 +23,14 @@ export async function ensureSchema(): Promise<boolean> {
         CREATE TABLE IF NOT EXISTS abyssal_profiles (
           user_id TEXT PRIMARY KEY,
           display_name TEXT NOT NULL,
+          tutorial_completed BOOLEAN NOT NULL DEFAULT FALSE,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
+      `;
+
+      await sql`
+        ALTER TABLE abyssal_profiles
+        ADD COLUMN IF NOT EXISTS tutorial_completed BOOLEAN NOT NULL DEFAULT FALSE
       `;
 
       await sql`

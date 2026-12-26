@@ -9,6 +9,7 @@ import {
   Expand,
   FlaskConical,
   Hammer,
+  HelpCircle,
   LogIn,
   RotateCcw,
   Search,
@@ -68,12 +69,14 @@ import { LeaderboardModal } from "./leaderboard-modal";
 import { MapDetailCard } from "./map-detail-card";
 import { SeabedMap, type MapParticle } from "./seabed-map";
 import { TechModal } from "./tech-modal";
+import { TutorialOverlay } from "./tutorial-overlay";
 
 const LS_SAVE_KEY = "abyssal_sanctuary_save_v1";
 const LS_DAILY_PREFIX = "abyssal_daily_save_v1_";
 const LS_GUEST_ID_KEY = "abyssal_guest_id_v1";
 const LS_GUEST_NAME_KEY = "abyssal_guest_name_v1";
 const LS_MUTE_KEY = "abyssal_muted_v1";
+const LS_TUTORIAL_PREFIX = "abyssal_tutorial_done_v1_";
 
 function formatRate(val: number): string {
   const rounded = Math.round(val * 10) / 10;
@@ -115,10 +118,12 @@ export function AbyssalSanctuaryApp() {
   const [offlineSummary, setOfflineSummary] = useState<OfflineGainSummary | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
 
-  // Modals
+  // Modals & Interactive Tutorial
   const [techModalTab, setTechModalTab] = useState<"tech" | "expand" | null>(null);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [showAdvisor, setShowAdvisor] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [tutorialRunKey, setTutorialRunKey] = useState(0);
 
   // Identity & Cloud Sync
   const [signedInUser, setSignedInUser] = useState<{
@@ -231,32 +236,66 @@ export function AbyssalSanctuaryApp() {
         setHydrated(true);
       }
 
+      const guestTutorialDone =
+        window.localStorage.getItem(`${LS_TUTORIAL_PREFIX}guest:${gId}`) === "1";
+
+      let signedInChecked = false;
+      let signedInTutorialDone = false;
+
       try {
         const profRes = await fetch("/api/profile", { cache: "no-store" });
-        if (!profRes.ok || cancelled) return;
-        const profData = (await profRes.json()) as {
-          signedIn?: boolean;
-          user?: { id: string; email: string; displayName: string } | null;
-        };
-        if (profData.signedIn && profData.user && !cancelled) {
-          setSignedInUser(profData.user);
-          const saveRes = await fetch("/api/save", { cache: "no-store" });
-          if (saveRes.ok && !cancelled) {
-            const saveData = (await saveRes.json()) as { save?: unknown };
-            const cloudSave = sanitizeSaveState(saveData.save);
-            if (cloudSave) {
-              const localPeak = localSave?.peakPopulation ?? 0;
-              const localUpdated = localSave?.lastTickAt ?? 0;
-              if (cloudSave.lastTickAt >= localUpdated || cloudSave.peakPopulation > localPeak) {
-                const sim = advanceSimulation(cloudSave, Date.now());
-                setState(sim.nextState);
-                if (sim.offlineSummary) setOfflineSummary(sim.offlineSummary);
+        if (profRes.ok && !cancelled) {
+          const profData = (await profRes.json()) as {
+            signedIn?: boolean;
+            user?: {
+              id: string;
+              email: string;
+              displayName: string;
+              tutorialCompleted?: boolean;
+            } | null;
+          };
+          if (profData.signedIn && profData.user && !cancelled) {
+            signedInChecked = true;
+            setSignedInUser({
+              id: profData.user.id,
+              email: profData.user.email,
+              displayName: profData.user.displayName,
+            });
+            const localUserDone =
+              window.localStorage.getItem(`${LS_TUTORIAL_PREFIX}user:${profData.user.id}`) === "1";
+            signedInTutorialDone = Boolean(profData.user.tutorialCompleted) || localUserDone;
+            if (signedInTutorialDone) {
+              window.localStorage.setItem(`${LS_TUTORIAL_PREFIX}user:${profData.user.id}`, "1");
+            }
+
+            const saveRes = await fetch("/api/save", { cache: "no-store" });
+            if (saveRes.ok && !cancelled) {
+              const saveData = (await saveRes.json()) as { save?: unknown };
+              const cloudSave = sanitizeSaveState(saveData.save);
+              if (cloudSave) {
+                const localPeak = localSave?.peakPopulation ?? 0;
+                const localUpdated = localSave?.lastTickAt ?? 0;
+                if (cloudSave.lastTickAt >= localUpdated || cloudSave.peakPopulation > localPeak) {
+                  const sim = advanceSimulation(cloudSave, Date.now());
+                  setState(sim.nextState);
+                  if (sim.offlineSummary) setOfflineSummary(sim.offlineSummary);
+                }
               }
             }
           }
         }
       } catch {
         // Offline or standalone
+      }
+
+      if (!cancelled) {
+        const shouldShowTutorial = signedInChecked
+          ? !signedInTutorialDone
+          : !guestTutorialDone;
+        if (shouldShowTutorial) {
+          setTutorialRunKey((k) => k + 1);
+          setTutorialOpen(true);
+        }
       }
     })();
 
@@ -610,6 +649,51 @@ export function AbyssalSanctuaryApp() {
     showToast("Overdrive Surge! 2× output (+40% O₂ & ⚡ drain) for 20s.");
   };
 
+  const persistTutorialCompleted = useCallback(() => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(`${LS_TUTORIAL_PREFIX}guest:${guestId}`, "1");
+        if (signedInRef.current) {
+          window.localStorage.setItem(
+            `${LS_TUTORIAL_PREFIX}user:${signedInRef.current.id}`,
+            "1",
+          );
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+
+    if (signedInRef.current) {
+      void fetch("/api/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tutorialCompleted: true }),
+      }).catch(() => {
+        // Non-blocking sync
+      });
+    }
+  }, [guestId]);
+
+  const handleTutorialFinish = useCallback(() => {
+    setTutorialOpen(false);
+    persistTutorialCompleted();
+    showToast("Guide complete! Tap ? anytime to replay.");
+  }, [persistTutorialCompleted, showToast]);
+
+  const handleTutorialSkip = useCallback(() => {
+    setTutorialOpen(false);
+    persistTutorialCompleted();
+  }, [persistTutorialCompleted]);
+
+  const handleStartTutorial = useCallback(() => {
+    setTechModalTab(null);
+    setShowLeaderboard(false);
+    setShowAdvisor(false);
+    setTutorialRunKey((k) => k + 1);
+    setTutorialOpen(true);
+  }, []);
+
   const inspectedTile = selectedTile
     ? state.tiles[tileIndex(selectedTile.x, selectedTile.y)]
     : null;
@@ -617,7 +701,7 @@ export function AbyssalSanctuaryApp() {
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-[#030914] text-slate-100">
       {/* FULL-VIEWPORT INTERACTIVE HEXAGONAL CANVAS */}
-      <div className="absolute inset-0 z-0">
+      <div className="absolute inset-0 z-0" data-tutorial-target="seabed-map">
         <SeabedMap
           state={state}
           connectedIndices={economy.connectedIndices}
@@ -640,7 +724,10 @@ export function AbyssalSanctuaryApp() {
               <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/20 ring-1 ring-cyan-400/40">
                 <span className="text-sm font-black text-cyan-300">AS</span>
               </div>
-              <div className="flex rounded-xl border border-slate-800 bg-[#040c18] p-0.5 text-[11px] font-semibold">
+              <div
+                data-tutorial-target="mode-switcher"
+                className="flex rounded-xl border border-slate-800 bg-[#040c18] p-0.5 text-[11px] font-semibold"
+              >
                 <button
                   type="button"
                   onClick={() => handleSwitchMode("sanctuary")}
@@ -674,7 +761,10 @@ export function AbyssalSanctuaryApp() {
 
             <div className="flex items-center gap-1.5">
               {/* Population & Happiness pill */}
-              <div className="flex items-center gap-2 rounded-xl border border-cyan-500/25 bg-cyan-950/35 px-2.5 py-1 text-xs">
+              <div
+                data-tutorial-target="population-pill"
+                className="flex items-center gap-2 rounded-xl border border-cyan-500/25 bg-cyan-950/35 px-2.5 py-1 text-xs"
+              >
                 <span className="inline-flex items-center gap-1 font-bold text-cyan-200">
                   <Users className="h-3.5 w-3.5 text-cyan-400" />
                   {Math.floor(state.population)}
@@ -685,6 +775,17 @@ export function AbyssalSanctuaryApp() {
                   {economy.happiness}%
                 </span>
               </div>
+
+              {/* Tutorial Guide */}
+              <button
+                type="button"
+                onClick={handleStartTutorial}
+                aria-label="Open interactive tutorial"
+                title="Interactive tutorial"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/70 text-cyan-300 transition hover:border-cyan-500/50 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+              >
+                <HelpCircle className="h-4 w-4" />
+              </button>
 
               {/* Mute */}
               <button
@@ -738,7 +839,10 @@ export function AbyssalSanctuaryApp() {
           </div>
 
           {/* Row 2: 4 Core Resource Pills */}
-          <div className="grid grid-cols-4 gap-1.5 text-xs">
+          <div
+            data-tutorial-target="resource-bar"
+            className="grid grid-cols-4 gap-1.5 text-xs"
+          >
             <div
               className={`rounded-xl border px-2 py-1 ${
                 economy.oxygenDeficit
@@ -962,7 +1066,10 @@ export function AbyssalSanctuaryApp() {
           ) : null}
 
           {/* Horizontal Scrollable Build Palette (>=44x44px touch targets) */}
-          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <div
+            data-tutorial-target="build-palette"
+            className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
             {PLACEABLE_BUILDINGS.map((bType) => {
               const def = BUILDING_DEFS[bType];
               const lockedByTech =
@@ -1041,7 +1148,7 @@ export function AbyssalSanctuaryApp() {
           </div>
 
           {/* Primary Action Bar (Surge, Expand, Tech, Ranks, AI Advisor) */}
-          <div className="grid grid-cols-5 gap-1.5">
+          <div data-tutorial-target="action-bar" className="grid grid-cols-5 gap-1.5">
             <button
               type="button"
               onClick={handleSurge}
@@ -1159,6 +1266,16 @@ export function AbyssalSanctuaryApp() {
           economy={economy}
           signedIn={Boolean(signedInUser)}
           onClose={() => setShowAdvisor(false)}
+        />
+      )}
+
+      {/* INTERACTIVE STEP-BY-STEP TUTORIAL OVERLAY */}
+      {tutorialOpen && !techModalTab && !showLeaderboard && !showAdvisor && !dailyFinished && (
+        <TutorialOverlay
+          key={tutorialRunKey}
+          open={tutorialOpen}
+          onFinish={handleTutorialFinish}
+          onSkip={handleTutorialSkip}
         />
       )}
     </div>
