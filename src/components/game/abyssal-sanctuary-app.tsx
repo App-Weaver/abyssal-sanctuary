@@ -39,14 +39,17 @@ import {
   getNextMilestoneProgress,
   getRecommendedTile,
   isTileExpanded,
+  linkComponentToNode,
   placeBuilding,
   researchTech,
   sanitizeSaveState,
   tileIndex,
   triggerSurge,
+  unlinkResourceLink,
   unlockTile,
   upgradeBuilding,
 } from "@/lib/game/engine";
+import { isInsideCentralDome } from "@/lib/game/hex";
 import {
   playBuildSound,
   playDemolishSound,
@@ -112,6 +115,7 @@ export function AbyssalSanctuaryApp() {
     "thermal",
   );
   const [selectedTile, setSelectedTile] = useState<{ x: number; y: number } | null>(null);
+  const [linkingFromIdx, setLinkingFromIdx] = useState<number | null>(null);
   const [particles, setParticles] = useState<MapParticle[]>([]);
   const [shaking, setShaking] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -505,6 +509,39 @@ export function AbyssalSanctuaryApp() {
     showToast("New Abyssal Sanctuary initialized.");
   };
 
+  const handleLinkPair = (componentIdx: number, nodeIdx: number) => {
+    if (dailyFinished) return;
+    const res = linkComponentToNode(state, componentIdx, nodeIdx, Date.now());
+    if (!res.ok) {
+      playErrorSound();
+      showToast(res.reason);
+      return;
+    }
+    playExpandSound();
+    const nx = nodeIdx % state.gridSize;
+    const ny = Math.floor(nodeIdx / state.gridSize);
+    spawnParticle(nx, ny, "#22d3ee", "⛓ Linked 2.6×!");
+    setState(res.state);
+    setLinkingFromIdx(null);
+    persistLocal(res.state);
+    showToast("Umbilical link established — +160% extraction yield!");
+  };
+
+  const handleUnlinkTile = (idx: number) => {
+    if (dailyFinished) return;
+    const res = unlinkResourceLink(state, idx);
+    if (!res.ok) {
+      playErrorSound();
+      showToast(res.reason);
+      return;
+    }
+    playDemolishSound();
+    setState(res.state);
+    setLinkingFromIdx(null);
+    persistLocal(res.state);
+    showToast("Umbilical link disconnected.");
+  };
+
   const handlePlaceAt = (x: number, y: number, type: PlaceableBuildingType) => {
     if (dailyFinished) return;
     const tile = state.tiles[tileIndex(x, y)];
@@ -517,30 +554,56 @@ export function AbyssalSanctuaryApp() {
     }
     playBuildSound();
     const def = BUILDING_DEFS[type];
-    const hasTerrainBonus = def.preferredTerrain && tile.terrain === def.preferredTerrain;
     spawnParticle(
       x,
       y,
       def.accentColor,
-      hasTerrainBonus ? `${def.shortName} 2×!` : `+${def.shortName}`,
+      res.linkedNodeCoord ? `${def.shortName} ⛓ 2.6×!` : `+${def.shortName}`,
     );
+    if (res.linkedNodeCoord) {
+      spawnParticle(
+        res.linkedNodeCoord.x,
+        res.linkedNodeCoord.y,
+        "#22d3ee",
+        "Umbilical Linked!",
+      );
+    }
     if (type === "dome" || type === "arcology") {
       triggerShake();
     }
     setState(res.state);
     setSelectedTile({ x, y });
+    setLinkingFromIdx(null);
     persistLocal(res.state);
   };
 
   const handleTileTap = (x: number, y: number) => {
     if (dailyFinished) return;
+    const idx = tileIndex(x, y);
+
+    // If user is in manual umbilical link mode, tapping an external node completes the link
+    if (linkingFromIdx !== null) {
+      const targetTile = state.tiles[idx];
+      if (targetTile && !isInsideCentralDome(x, y) && targetTile.terrain !== "plain") {
+        handleLinkPair(linkingFromIdx, idx);
+        return;
+      }
+      setLinkingFromIdx(null);
+    }
+
     if (!isTileExpanded(state, x, y)) {
       setSelectedTile({ x, y });
       return;
     }
 
-    const tile = state.tiles[tileIndex(x, y)];
+    const tile = state.tiles[idx];
     if (!tile) return;
+
+    // Tapping a scarce external resource node always inspects/manages its umbilical link
+    if (!isInsideCentralDome(x, y) && tile.terrain !== "plain") {
+      setSelectedTile({ x, y });
+      return;
+    }
 
     if (selectedTool === "demolish") {
       if (!tile.building) {
@@ -722,6 +785,10 @@ export function AbyssalSanctuaryApp() {
         <SeabedMap
           state={state}
           connectedIndices={economy.connectedIndices}
+          activeLinks={economy.activeLinks}
+          linkedComponentIndices={economy.linkedComponentIndices}
+          linkedNodeIndices={economy.linkedNodeIndices}
+          linkingFromIdx={linkingFromIdx}
           selectedTool={selectedTool}
           selectedTile={selectedTile}
           recommendedTile={recommendedTile}
@@ -983,6 +1050,20 @@ export function AbyssalSanctuaryApp() {
           </button>
         )}
 
+        {/* Manual Umbilical Link Mode Banner */}
+        {linkingFromIdx !== null && (
+          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-300/60 bg-cyan-950/90 px-3.5 py-1 text-xs font-semibold text-cyan-100 shadow-lg backdrop-blur-xl">
+            <span>Tap a highlighted external resource node to establish umbilical link</span>
+            <button
+              type="button"
+              onClick={() => setLinkingFromIdx(null)}
+              className="rounded-full bg-cyan-400/20 px-2 py-0.5 text-[10px] font-bold text-cyan-200 hover:bg-cyan-400/35"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
         {/* Transient Action Toast */}
         {toast && (
           <div className="animate-notice-in rounded-full border border-cyan-400/40 bg-[#071a33]/92 px-3.5 py-1.5 text-xs font-semibold text-cyan-100 shadow-xl backdrop-blur-md">
@@ -1059,12 +1140,21 @@ export function AbyssalSanctuaryApp() {
               state={state}
               economy={economy}
               disabled={dailyFinished}
+              linkingFromIdx={linkingFromIdx}
               onQuickBuild={handlePlaceAt}
               onUnlockTile={handleUnlockTile}
+              onStartLinkMode={(compIdx) =>
+                setLinkingFromIdx((prev) => (prev === compIdx ? null : compIdx))
+              }
+              onLinkPair={handleLinkPair}
+              onUnlinkTile={handleUnlinkTile}
               onUpgrade={handleUpgradeSelected}
               onDemolish={handleDemolishSelected}
               onOpenExpand={() => setTechModalTab("expand")}
-              onDismiss={() => setSelectedTile(null)}
+              onDismiss={() => {
+                setSelectedTile(null);
+                setLinkingFromIdx(null);
+              }}
             />
           ) : nextMilestone ? (
             <div className="flex items-center gap-3 rounded-xl border border-slate-800/90 bg-[#081930] px-3 py-1.5 text-[11px]">

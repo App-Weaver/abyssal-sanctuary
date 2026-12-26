@@ -1,5 +1,6 @@
 import type {
   BuildingType,
+  LinkedResourceType,
   PlaceableBuildingType,
   Resources,
   TechId,
@@ -11,12 +12,23 @@ export const MAX_BUILDING_LEVEL = 3;
 export const DAILY_SPRINT_MS = 3 * 60 * 1000; // 3-minute daily challenge sprint
 export const SURGE_DURATION_MS = 20_000;
 export const SURGE_COOLDOWN_MS = 45_000;
+/** Multiplier applied when an internal dome component is linked to a scarce external resource node */
+export const EXTERNAL_LINK_MULTIPLIER = 2.6;
+
+export const LINKABLE_COMPONENT_MAP: Partial<
+  Record<BuildingType, { terrain: TerrainType; resourceType: LinkedResourceType; label: string }>
+> = {
+  thermal: { terrain: "vent", resourceType: "energy", label: "Hydrothermal Vent" },
+  harvester: { terrain: "ridge", resourceType: "minerals", label: "Mineral Ridge" },
+  farm: { terrain: "trench", resourceType: "oxygen", label: "Kelp Trench" },
+};
 
 export interface BuildingDefinition {
   type: BuildingType;
   name: string;
   shortName: string;
   tagline: string;
+  placementZone: "dome" | "any";
   cost: Partial<Resources>;
   baseRates: Partial<Resources>;
   popCapacity: number;
@@ -30,20 +42,22 @@ export interface BuildingDefinition {
 export const BUILDING_DEFS: Record<BuildingType, BuildingDefinition> = {
   command: {
     type: "command",
-    name: "Command Nexus",
-    shortName: "Nexus",
-    tagline: "Core pressurized hub & pipeline origin",
+    name: "Sanctuary Core",
+    shortName: "Core",
+    tagline: "Central dome hub & umbilical manifold",
+    placementZone: "dome",
     cost: {},
-    baseRates: { oxygen: 5, energy: 6, minerals: 3, credits: 3 },
+    baseRates: { oxygen: 3.2, energy: 3.8, minerals: 1.5, credits: 2.0 },
     popCapacity: 15,
     happinessBonus: 10,
     accentColor: "#22d3ee",
   },
   dome: {
     type: "dome",
-    name: "Pressurized Dome",
-    shortName: "Dome",
+    name: "Habitat Module",
+    shortName: "Habitat",
     tagline: "+14 Pop cap · Generates Credits · Uses O₂ & ⚡",
+    placementZone: "dome",
     cost: { minerals: 35, credits: 20 },
     baseRates: { oxygen: -2.2, energy: -2.0, credits: 2.8 },
     popCapacity: 14,
@@ -52,48 +66,52 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDefinition> = {
   },
   thermal: {
     type: "thermal",
-    name: "Thermal Plant",
-    shortName: "Thermal",
-    tagline: "+7⚡/s (+100% on Hydrothermal Vent)",
+    name: "Thermal Reactor",
+    shortName: "Reactor",
+    tagline: "+2.2⚡/s base · 2.6× linked to external Vent",
+    placementZone: "dome",
     cost: { minerals: 25, credits: 10 },
-    baseRates: { energy: 7.0, minerals: -0.4 },
+    baseRates: { energy: 2.2, minerals: -0.35 },
     popCapacity: 0,
     happinessBonus: 0,
     preferredTerrain: "vent",
-    terrainBonusMultiplier: 2.0,
+    terrainBonusMultiplier: EXTERNAL_LINK_MULTIPLIER,
     accentColor: "#fb923c",
   },
   harvester: {
     type: "harvester",
-    name: "Seabed Harvester",
-    shortName: "Harvester",
-    tagline: "+6💎/s (+100% on Mineral Ridge) · Uses ⚡",
+    name: "Ore Refinery",
+    shortName: "Refinery",
+    tagline: "+1.8💎/s base · 2.6× linked to external Ridge",
+    placementZone: "dome",
     cost: { minerals: 20, credits: 15 },
-    baseRates: { minerals: 6.0, energy: -1.4 },
+    baseRates: { minerals: 1.8, energy: -1.3 },
     popCapacity: 0,
     happinessBonus: 0,
     preferredTerrain: "ridge",
-    terrainBonusMultiplier: 2.0,
+    terrainBonusMultiplier: EXTERNAL_LINK_MULTIPLIER,
     accentColor: "#a78bfa",
   },
   farm: {
     type: "farm",
-    name: "Kelp Bio-Farm",
-    shortName: "Bio-Farm",
-    tagline: "+7.5 O₂/s (+75% on Kelp Trench) · +6% Joy",
+    name: "Bio-Hydroponics",
+    shortName: "Bio-Bay",
+    tagline: "+2.8 O₂/s base · 2.6× linked to external Trench",
+    placementZone: "dome",
     cost: { minerals: 22, credits: 12 },
-    baseRates: { oxygen: 7.5, energy: -1.0 },
+    baseRates: { oxygen: 2.8, energy: -0.95 },
     popCapacity: 0,
     happinessBonus: 6,
     preferredTerrain: "trench",
-    terrainBonusMultiplier: 1.75,
+    terrainBonusMultiplier: EXTERNAL_LINK_MULTIPLIER,
     accentColor: "#34d399",
   },
   pipeline: {
     type: "pipeline",
-    name: "Pressure Pipeline",
-    shortName: "Pipeline",
-    tagline: "Links facilities to Nexus for +25% output",
+    name: "Relay Conduit",
+    shortName: "Conduit",
+    tagline: "Links internal modules to Core for +25% output",
+    placementZone: "any",
     cost: { minerals: 10, credits: 5 },
     baseRates: {},
     popCapacity: 0,
@@ -102,11 +120,12 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDefinition> = {
   },
   plaza: {
     type: "plaza",
-    name: "Bio-Lum Plaza",
-    shortName: "Plaza",
-    tagline: "+16% Sanctuary Happiness · +2◈/s",
+    name: "Bio-Lum Atrium",
+    shortName: "Atrium",
+    tagline: "+16% Sanctuary Happiness · +2.5◈/s",
+    placementZone: "dome",
     cost: { minerals: 55, credits: 65 },
-    baseRates: { energy: -1.5, oxygen: 2.0, credits: 2.5 },
+    baseRates: { energy: -1.5, oxygen: 1.6, credits: 2.5 },
     popCapacity: 0,
     happinessBonus: 16,
     requiredTech: "hydro_plaza",
@@ -116,9 +135,10 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDefinition> = {
     type: "spire",
     name: "Research Spire",
     shortName: "Spire",
-    tagline: "+9◈/s Bio-Credits · Accelerates Surge",
+    tagline: "+8◈/s Bio-Credits · Accelerates Surge",
+    placementZone: "dome",
     cost: { minerals: 75, credits: 90 },
-    baseRates: { energy: -2.8, credits: 9.0 },
+    baseRates: { energy: -2.8, credits: 8.0 },
     popCapacity: 0,
     happinessBonus: 4,
     requiredTech: "abyssal_telemetry",
@@ -126,11 +146,12 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDefinition> = {
   },
   arcology: {
     type: "arcology",
-    name: "Megadome Arcology",
+    name: "Arcology Tower",
     shortName: "Arcology",
     tagline: "+42 Pop cap · +8◈/s · +10% Joy",
+    placementZone: "dome",
     cost: { minerals: 160, credits: 180 },
-    baseRates: { oxygen: -4.5, energy: -4.5, credits: 8.5 },
+    baseRates: { oxygen: -4.5, energy: -4.5, credits: 8.0 },
     popCapacity: 42,
     happinessBonus: 10,
     requiredTech: "megadome_arcologies",
@@ -281,9 +302,38 @@ export const MILESTONES: MilestoneDefinition[] = [
 ];
 
 export const INITIAL_UNLOCKED_COORDS: ReadonlyArray<{ x: number; y: number }> = [
-  { x: 4, y: 4 }, // Command Nexus
-  { x: 5, y: 4 }, // Adjacent Hydrothermal Vent
-  { x: 4, y: 5 }, // Adjacent Kelp Trench
+  // Central Sanctuary Dome inner core (Command Core + 6 ring-1 interior deck slots)
+  { x: 4, y: 4 },
+  { x: 5, y: 4 },
+  { x: 3, y: 4 },
+  { x: 4, y: 5 },
+  { x: 3, y: 5 },
+  { x: 4, y: 3 },
+  { x: 3, y: 3 },
+  // 3 Scarce Sector I external resource nodes outside the dome wall (ready to link!)
+  { x: 7, y: 4 }, // External Hydrothermal Vent
+  { x: 2, y: 6 }, // External Mineral Ridge
+  { x: 2, y: 2 }, // External Kelp Trench
+];
+
+export const SCARCE_EXTERNAL_NODES: ReadonlyArray<{
+  x: number;
+  y: number;
+  terrain: TerrainType;
+  sector: 1 | 2 | 3;
+}> = [
+  // Sector I (just outside the Central Dome perimeter, hexDistance === 3)
+  { x: 7, y: 4, terrain: "vent", sector: 1 },
+  { x: 2, y: 6, terrain: "ridge", sector: 1 },
+  { x: 2, y: 2, terrain: "trench", sector: 1 },
+  // Sector II (scarce deep shelf nodes)
+  { x: 8, y: 3, terrain: "ridge", sector: 2 },
+  { x: 1, y: 5, terrain: "vent", sector: 2 },
+  { x: 6, y: 8, terrain: "trench", sector: 2 },
+  // Sector III (scarce outer abyssal basin nodes)
+  { x: 0, y: 2, terrain: "vent", sector: 3 },
+  { x: 9, y: 6, terrain: "ridge", sector: 3 },
+  { x: 4, y: 9, terrain: "trench", sector: 3 },
 ];
 
 export function isTileUnlocked(x: number, y: number, sectorTier: 1 | 2 | 3): boolean {

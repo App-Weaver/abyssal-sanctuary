@@ -22,6 +22,18 @@ export type BuildingType =
 
 export type PlaceableBuildingType = Exclude<BuildingType, "command">;
 
+export type TileZone = "dome" | "seabed";
+
+export type LinkedResourceType = "energy" | "minerals" | "oxygen";
+
+export interface ResourceLink {
+  id: string;
+  componentIdx: number; // tileIndex of internal dome component (thermal, harvester, or farm)
+  nodeIdx: number; // tileIndex of external resource node (vent, ridge, or trench)
+  resourceType: LinkedResourceType;
+  establishedAt: number;
+}
+
 export interface BuildingInstance {
   type: BuildingType;
   level: number; // 1 to 3
@@ -74,7 +86,8 @@ export interface GameSaveState {
   dailyDateKey: string | null;
   gridSize: number; // 10
   sectorTier: 1 | 2 | 3; // 1: 6x6 (2..7), 2: 8x8 (1..8), 3: 10x10 (0..9)
-  unlockedTiles?: number[]; // individual unlocked tile indices (starts with 3 tiles)
+  unlockedTiles?: number[]; // individual unlocked tile indices
+  resourceLinks?: ResourceLink[]; // umbilical links from internal dome components to external scarce resource nodes
   tiles: SeabedTile[];
   resources: Resources;
   population: number;
@@ -96,6 +109,9 @@ export interface EconomySnapshot {
   popGrowthPerSec: number;
   connectedIndices: Set<number>;
   connectedCount: number;
+  linkedComponentIndices: Set<number>;
+  linkedNodeIndices: Set<number>;
+  activeLinks: ResourceLink[];
   totalFacilities: number;
   oxygenDeficit: boolean;
   energyDeficit: boolean;

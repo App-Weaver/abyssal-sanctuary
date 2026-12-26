@@ -130,9 +130,29 @@ export const AXIAL_EDGE_NEIGHBORS: ReadonlyArray<AxialCoord> = [
   { q: 1, r: -1 },
 ];
 
-/** Center of the 10x10 hex map in world coordinates (anchored around Command Nexus at (4,4)) */
+/** Center of the 10x10 hex map in world coordinates (anchored on the Central Sanctuary Dome core at (4,4)) */
 export function getMapCenterWorld(radius: number = HEX_RADIUS): WorldPoint {
-  return gridToWorld(4.5, 4.5, radius);
+  return gridToWorld(4, 4, radius);
+}
+
+/** Exact axial hex distance between two 2D grid coordinates */
+export function gridHexDistance(x1: number, y1: number, x2: number, y2: number): number {
+  const a = gridToAxial(x1, y1);
+  const b = gridToAxial(x2, y2);
+  return (Math.abs(a.q - b.q) + Math.abs(a.q + a.r - b.q - b.r) + Math.abs(a.r - b.r)) / 2;
+}
+
+export const CENTRAL_DOME_CENTER = { x: 4, y: 4 } as const;
+export const CENTRAL_DOME_HEX_RADIUS = 2;
+
+/** Returns true if tile (x, y) lies inside the Central Sanctuary Dome (19 interior hex slots) */
+export function isInsideCentralDome(x: number, y: number): boolean {
+  return gridHexDistance(x, y, CENTRAL_DOME_CENTER.x, CENTRAL_DOME_CENTER.y) <= CENTRAL_DOME_HEX_RADIUS;
+}
+
+/** Returns true if tile (x, y) is on the outer ring of the Central Sanctuary Dome (distance === 2) */
+export function isCentralDomePerimeter(x: number, y: number): boolean {
+  return gridHexDistance(x, y, CENTRAL_DOME_CENTER.x, CENTRAL_DOME_CENTER.y) === CENTRAL_DOME_HEX_RADIUS;
 }
 
 /** Deterministic hash in [0, 1) for procedural terrain props on tile (x, y) */

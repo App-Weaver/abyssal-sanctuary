@@ -1,10 +1,13 @@
 import {
   BUILDING_DEFS,
   DAILY_SPRINT_MS,
+  EXTERNAL_LINK_MULTIPLIER,
   GRID_SIZE,
   INITIAL_UNLOCKED_COORDS,
+  LINKABLE_COMPONENT_MAP,
   MAX_BUILDING_LEVEL,
   MILESTONES,
+  SCARCE_EXTERNAL_NODES,
   SECTOR_TIERS,
   SURGE_COOLDOWN_MS,
   SURGE_DURATION_MS,
@@ -14,15 +17,23 @@ import {
   isTileUnlocked,
 } from "./config";
 import { createSeededRng } from "./date";
-import { AXIAL_EDGE_NEIGHBORS, axialToGrid, gridToAxial } from "./hex";
+import {
+  AXIAL_EDGE_NEIGHBORS,
+  axialToGrid,
+  gridHexDistance,
+  gridToAxial,
+  isInsideCentralDome,
+} from "./hex";
 import type {
   AbyssalEventState,
+  BuildingType,
   EconomySnapshot,
   GameMode,
   GameSaveState,
   MetaProgress,
   OfflineGainSummary,
   PlaceableBuildingType,
+  ResourceLink,
   Resources,
   SeabedTile,
   TechId,
@@ -102,52 +113,40 @@ export function generateSeabedTiles(seedKey: string): SeabedTile[] {
 
   for (let y = 0; y < GRID_SIZE; y++) {
     for (let x = 0; x < GRID_SIZE; x++) {
-      let terrain: TerrainType = "plain";
-      const roll = rng();
-      const distFromCenter = Math.max(Math.abs(x - COMMAND_X), Math.abs(y - COMMAND_Y));
-
-      // Outer rings are richer in resources to reward Sector Expansion
-      const richnessBoost = distFromCenter >= 3 ? 0.12 : 0;
-      if (roll < 0.08 + richnessBoost * 0.4) {
-        terrain = "vent";
-      } else if (roll < 0.17 + richnessBoost * 0.75) {
-        terrain = "ridge";
-      } else if (roll < 0.25 + richnessBoost) {
-        terrain = "trench";
-      }
-
       tiles.push({
         x,
         y,
-        terrain,
+        terrain: "plain",
         building: null,
       });
     }
   }
 
-  // Ensure Command Nexus sits on plain seabed at (4,4)
-  tiles[tileIndex(COMMAND_X, COMMAND_Y)].terrain = "plain";
+  // Place Sanctuary Core at the heart of the Central Dome (4,4)
   tiles[tileIndex(COMMAND_X, COMMAND_Y)].building = {
     type: "command",
     level: 1,
     builtAt: Date.now(),
   };
 
-  // Guarantee one of each terrain adjacent/near Command Nexus for immediate juicy decisions
-  const guaranteed: Array<{ x: number; y: number; terrain: TerrainType }> = [
-    { x: 5, y: 4, terrain: "vent" },
-    { x: 4, y: 5, terrain: "trench" },
-    { x: 3, y: 4, terrain: "ridge" },
-    { x: 6, y: 6, terrain: "vent" },
-    { x: 2, y: 6, terrain: "ridge" },
-    { x: 6, y: 2, terrain: "trench" },
-  ];
-
-  for (const g of guaranteed) {
-    const idx = tileIndex(g.x, g.y);
-    if (!tiles[idx].building) {
-      tiles[idx].terrain = g.terrain;
+  // Place strictly scarce external resource nodes outside the Central Dome (3 per sector = 9 total)
+  // Shuffle terrain types per sector using the deterministic seed for daily run variety
+  const sectors: Array<1 | 2 | 3> = [1, 2, 3];
+  for (const sector of sectors) {
+    const sectorNodes = SCARCE_EXTERNAL_NODES.filter((n) => n.sector === sector);
+    const terrains: TerrainType[] = ["vent", "ridge", "trench"];
+    for (let i = terrains.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = terrains[i];
+      terrains[i] = terrains[j];
+      terrains[j] = tmp;
     }
+    sectorNodes.forEach((node, idx) => {
+      const tIdx = tileIndex(node.x, node.y);
+      if (!isInsideCentralDome(node.x, node.y) && !tiles[tIdx].building) {
+        tiles[tIdx].terrain = terrains[idx % terrains.length];
+      }
+    });
   }
 
   return tiles;
@@ -180,11 +179,12 @@ export function createInitialSaveState(
     gridSize: GRID_SIZE,
     sectorTier: 1,
     unlockedTiles: INITIAL_UNLOCKED_COORDS.map((c) => tileIndex(c.x, c.y)),
+    resourceLinks: [],
     tiles,
     resources:
       mode === "daily"
-        ? { oxygen: 120, energy: 120, minerals: 150, credits: 120 }
-        : { oxygen: 100, energy: 100, minerals: 110, credits: 80 },
+        ? { oxygen: 110, energy: 110, minerals: 130, credits: 100 }
+        : { oxygen: 95, energy: 95, minerals: 95, credits: 70 },
     population: 10,
     peakPopulation: 10,
     happiness: 78,
@@ -270,11 +270,133 @@ export function computeConnectedTiles(
   return connected;
 }
 
+export function getValidResourceLinks(
+  state: Pick<GameSaveState, "tiles" | "sectorTier" | "unlockedTiles" | "resourceLinks">,
+): ResourceLink[] {
+  if (!Array.isArray(state.resourceLinks) || state.resourceLinks.length === 0) return [];
+  const unlockedSet = getUnlockedTileSet(state);
+  const usedComponents = new Set<number>();
+  const usedNodes = new Set<number>();
+  const valid: ResourceLink[] = [];
+
+  for (const link of state.resourceLinks) {
+    const compTile = state.tiles[link.componentIdx];
+    const nodeTile = state.tiles[link.nodeIdx];
+    if (!compTile?.building || !nodeTile) continue;
+    const rule = LINKABLE_COMPONENT_MAP[compTile.building.type];
+    if (!rule) continue;
+    if (nodeTile.terrain !== rule.terrain) continue;
+    if (isInsideCentralDome(nodeTile.x, nodeTile.y)) continue;
+    if (!unlockedSet.has(link.nodeIdx)) continue;
+    if (usedComponents.has(link.componentIdx) || usedNodes.has(link.nodeIdx)) continue;
+
+    usedComponents.add(link.componentIdx);
+    usedNodes.add(link.nodeIdx);
+    valid.push({
+      ...link,
+      resourceType: rule.resourceType,
+    });
+  }
+
+  return valid;
+}
+
+export function findAvailableExternalNodes(
+  state: Pick<GameSaveState, "tiles" | "sectorTier" | "unlockedTiles" | "resourceLinks">,
+  componentType: BuildingType,
+): SeabedTile[] {
+  const rule = LINKABLE_COMPONENT_MAP[componentType];
+  if (!rule) return [];
+  const unlockedSet = getUnlockedTileSet(state);
+  const activeLinks = getValidResourceLinks(state);
+  const usedNodes = new Set(activeLinks.map((l) => l.nodeIdx));
+
+  return state.tiles.filter((t, idx) => {
+    if (isInsideCentralDome(t.x, t.y)) return false;
+    if (t.terrain !== rule.terrain) return false;
+    if (!unlockedSet.has(idx)) return false;
+    return !usedNodes.has(idx);
+  });
+}
+
+export function linkComponentToNode(
+  state: GameSaveState,
+  componentIdx: number,
+  nodeIdx: number,
+  now: number = Date.now(),
+): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
+  const compTile = state.tiles[componentIdx];
+  const nodeTile = state.tiles[nodeIdx];
+  if (!compTile?.building) {
+    return { ok: false, reason: "Select an internal Reactor, Refinery, or Bio-Bay first." };
+  }
+  if (!nodeTile || isInsideCentralDome(nodeTile.x, nodeTile.y)) {
+    return { ok: false, reason: "Target must be an external resource node outside the dome." };
+  }
+  const rule = LINKABLE_COMPONENT_MAP[compTile.building.type];
+  if (!rule) {
+    return { ok: false, reason: "This internal module does not link to external nodes." };
+  }
+  if (nodeTile.terrain !== rule.terrain) {
+    return { ok: false, reason: `Requires an external ${rule.label} node.` };
+  }
+  if (!isTileExpanded(state, nodeTile.x, nodeTile.y)) {
+    return { ok: false, reason: "Survey this external node first before establishing a link." };
+  }
+
+  const currentLinks = getValidResourceLinks(state);
+  const nodeTakenBy = currentLinks.find((l) => l.nodeIdx === nodeIdx && l.componentIdx !== componentIdx);
+  if (nodeTakenBy) {
+    return { ok: false, reason: "External node is already tapped by another internal component." };
+  }
+
+  const filtered = currentLinks.filter((l) => l.componentIdx !== componentIdx && l.nodeIdx !== nodeIdx);
+  const nextLinks: ResourceLink[] = [
+    ...filtered,
+    {
+      id: `link-${componentIdx}-${nodeIdx}`,
+      componentIdx,
+      nodeIdx,
+      resourceType: rule.resourceType,
+      establishedAt: now,
+    },
+  ];
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      resourceLinks: nextLinks,
+    },
+  };
+}
+
+export function unlinkResourceLink(
+  state: GameSaveState,
+  tileIdx: number,
+): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
+  const currentLinks = getValidResourceLinks(state);
+  const nextLinks = currentLinks.filter((l) => l.componentIdx !== tileIdx && l.nodeIdx !== tileIdx);
+  if (nextLinks.length === currentLinks.length) {
+    return { ok: false, reason: "No active umbilical link on this tile." };
+  }
+  return {
+    ok: true,
+    state: {
+      ...state,
+      resourceLinks: nextLinks,
+    },
+  };
+}
+
 export function computeEconomy(
   state: GameSaveState,
   now: number = Date.now(),
 ): EconomySnapshot {
   const connectedIndices = computeConnectedTiles(state.tiles, state.sectorTier, state.unlockedTiles);
+  const activeLinks = getValidResourceLinks(state);
+  const linkedComponentIndices = new Set(activeLinks.map((l) => l.componentIdx));
+  const linkedNodeIndices = new Set(activeLinks.map((l) => l.nodeIdx));
   const hasConduits = state.unlockedTechs.includes("pressure_conduits");
   const hasAlgae = state.unlockedTechs.includes("bioluminescent_algae");
   const hasDrills = state.unlockedTechs.includes("deep_core_drills");
@@ -305,9 +427,14 @@ export function computeEconomy(
     const levelMult = 1 + (b.level - 1) * 0.65;
     const netMult = isConnected && b.type !== "command" ? 1 + networkBonusPct : 1;
     const resonanceMult = isConnected && hasResonance ? 1.35 : 1;
+    const isLinkedToExternalNode = linkedComponentIndices.has(i);
+    const hasLegacyTerrainMatch =
+      !isInsideCentralDome(tile.x, tile.y) &&
+      def.preferredTerrain &&
+      tile.terrain === def.preferredTerrain;
     const terrainMult =
-      def.preferredTerrain && tile.terrain === def.preferredTerrain
-        ? def.terrainBonusMultiplier ?? 1
+      isLinkedToExternalNode || hasLegacyTerrainMatch
+        ? def.terrainBonusMultiplier ?? EXTERNAL_LINK_MULTIPLIER
         : 1;
 
     // Capacity
@@ -416,6 +543,9 @@ export function computeEconomy(
     popGrowthPerSec,
     connectedIndices,
     connectedCount: connectedIndices.size,
+    linkedComponentIndices,
+    linkedNodeIndices,
+    activeLinks,
     totalFacilities,
     oxygenDeficit,
     energyDeficit,
@@ -578,16 +708,28 @@ export function placeBuilding(
   y: number,
   type: PlaceableBuildingType,
   now: number = Date.now(),
-): { ok: true; state: GameSaveState } | { ok: false; reason: string } {
+):
+  | { ok: true; state: GameSaveState; linkedNodeCoord?: { x: number; y: number } }
+  | { ok: false; reason: string } {
   if (!isTileExpanded(state, x, y)) {
-    return { ok: false, reason: "Unexplored seabed — unlock this hex first." };
+    return { ok: false, reason: "Unexplored sector — survey this hex first." };
   }
   const idx = tileIndex(x, y);
   const tile = state.tiles[idx];
   if (!tile || tile.building) {
-    return { ok: false, reason: "Tile already occupied." };
+    return { ok: false, reason: "Slot already occupied." };
   }
   const def = BUILDING_DEFS[type];
+  const insideDome = isInsideCentralDome(x, y);
+  if (def.placementZone === "dome" && !insideDome) {
+    return { ok: false, reason: `${def.shortName} must be placed inside the Central Sanctuary Dome.` };
+  }
+  if (!insideDome && tile.terrain !== "plain") {
+    return {
+      ok: false,
+      reason: "External resource nodes are tapped via Umbilical Links from inside the dome.",
+    };
+  }
   if (def.requiredTech && !state.unlockedTechs.includes(def.requiredTech)) {
     return { ok: false, reason: "Research required tech first." };
   }
@@ -602,11 +744,41 @@ export function placeBuilding(
     building: { type, level: 1, builtAt: now },
   };
 
+  let nextLinks = getValidResourceLinks(state);
+  let linkedNodeCoord: { x: number; y: number } | undefined;
+
+  // Automatically tether linkable internal dome components to the nearest available scarce external node
+  const linkRule = LINKABLE_COMPONENT_MAP[type];
+  if (insideDome && linkRule) {
+    const candidateState = { ...state, tiles: nextTiles, resourceLinks: nextLinks };
+    const available = findAvailableExternalNodes(candidateState, type);
+    if (available.length > 0) {
+      available.sort(
+        (a, b) => gridHexDistance(x, y, a.x, a.y) - gridHexDistance(x, y, b.x, b.y),
+      );
+      const best = available[0];
+      const nodeIdx = tileIndex(best.x, best.y);
+      nextLinks = [
+        ...nextLinks,
+        {
+          id: `link-${idx}-${nodeIdx}`,
+          componentIdx: idx,
+          nodeIdx,
+          resourceType: linkRule.resourceType,
+          establishedAt: now,
+        },
+      ];
+      linkedNodeCoord = { x: best.x, y: best.y };
+    }
+  }
+
   return {
     ok: true,
+    linkedNodeCoord,
     state: {
       ...state,
       tiles: nextTiles,
+      resourceLinks: nextLinks,
       resources: spendResources(state.resources, cost),
       meta: {
         ...state.meta,
@@ -669,12 +841,16 @@ export function demolishBuilding(
 
   const nextTiles = state.tiles.slice();
   nextTiles[idx] = { ...tile, building: null };
+  const nextLinks = getValidResourceLinks(state).filter(
+    (l) => l.componentIdx !== idx && l.nodeIdx !== idx,
+  );
 
   return {
     ok: true,
     state: {
       ...state,
       tiles: nextTiles,
+      resourceLinks: nextLinks,
       resources: {
         ...state.resources,
         minerals: state.resources.minerals + refundMinerals,
@@ -857,22 +1033,12 @@ export function getRecommendedTile(
 ): { x: number; y: number } | null {
   if (state.meta.totalBuildingsPlaced >= 3) return null;
   if (selectedTool === "inspect" || selectedTool === "demolish") return null;
-  const preferred = BUILDING_DEFS[selectedTool].preferredTerrain;
-  if (preferred) {
-    const match = state.tiles.find(
-      (t) =>
-        !t.building &&
-        t.terrain === preferred &&
-        isTileExpanded(state, t.x, t.y) &&
-        Math.abs(t.x - COMMAND_X) + Math.abs(t.y - COMMAND_Y) <= 2,
-    );
-    if (match) return { x: match.x, y: match.y };
-  }
   const adj = state.tiles.find(
     (t) =>
       !t.building &&
+      isInsideCentralDome(t.x, t.y) &&
       isTileExpanded(state, t.x, t.y) &&
-      Math.abs(t.x - COMMAND_X) + Math.abs(t.y - COMMAND_Y) === 1,
+      gridHexDistance(t.x, t.y, COMMAND_X, COMMAND_Y) === 1,
   );
   return adj ? { x: adj.x, y: adj.y } : null;
 }
@@ -896,6 +1062,22 @@ export function sanitizeSaveState(raw: unknown): GameSaveState | null {
         )
       : undefined;
 
+  const sanitizedLinks: ResourceLink[] = Array.isArray(obj.resourceLinks)
+    ? obj.resourceLinks.filter(
+        (l): l is ResourceLink =>
+          Boolean(l) &&
+          typeof l.componentIdx === "number" &&
+          typeof l.nodeIdx === "number" &&
+          Number.isInteger(l.componentIdx) &&
+          Number.isInteger(l.nodeIdx) &&
+          l.componentIdx >= 0 &&
+          l.componentIdx <= maxIdx &&
+          l.nodeIdx >= 0 &&
+          l.nodeIdx <= maxIdx &&
+          (l.resourceType === "energy" || l.resourceType === "minerals" || l.resourceType === "oxygen"),
+      )
+    : [];
+
   return {
     version: SAVE_VERSION,
     mode: obj.mode === "daily" ? "daily" : "sanctuary",
@@ -905,6 +1087,7 @@ export function sanitizeSaveState(raw: unknown): GameSaveState | null {
     ...(sanitizedUnlocked && sanitizedUnlocked.length > 0
       ? { unlockedTiles: sanitizedUnlocked }
       : {}),
+    resourceLinks: sanitizedLinks,
     tiles: obj.tiles,
     resources: {
       oxygen: Number.isFinite(obj.resources.oxygen) ? obj.resources.oxygen : 100,

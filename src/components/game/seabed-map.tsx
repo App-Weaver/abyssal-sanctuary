@@ -2,9 +2,16 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compass, Layers, LocateFixed, ZoomIn, ZoomOut } from "lucide-react";
-import { BUILDING_DEFS, GRID_SIZE, isTileUnlocked } from "@/lib/game/config";
+import {
+  BUILDING_DEFS,
+  EXTERNAL_LINK_MULTIPLIER,
+  GRID_SIZE,
+  LINKABLE_COMPONENT_MAP,
+  isTileUnlocked,
+} from "@/lib/game/config";
 import {
   canAfford,
+  findAvailableExternalNodes,
   getBuildingCost,
   getUnlockedTileSet,
   isFrontierTile,
@@ -17,15 +24,19 @@ import {
   axialToGrid,
   getHexCorners,
   getMapCenterWorld,
+  gridHexDistance,
   gridToAxial,
   gridToWorld,
+  isInsideCentralDome,
   tileHash,
   worldToGrid,
 } from "@/lib/game/hex";
 import type {
   BuildingType,
   GameSaveState,
+  LinkedResourceType,
   PlaceableBuildingType,
+  ResourceLink,
   SeabedTile,
   TerrainType,
 } from "@/lib/game/types";
@@ -42,6 +53,10 @@ export interface MapParticle {
 interface SeabedMapProps {
   state: GameSaveState;
   connectedIndices: Set<number>;
+  activeLinks: ResourceLink[];
+  linkedComponentIndices: Set<number>;
+  linkedNodeIndices: Set<number>;
+  linkingFromIdx: number | null;
   selectedTool: PlaceableBuildingType | "inspect" | "demolish";
   selectedTile: { x: number; y: number } | null;
   recommendedTile: { x: number; y: number } | null;
@@ -1017,9 +1032,304 @@ function drawHolographicPreview(
   ctx.restore();
 }
 
+const LINK_RESOURCE_COLORS: Record<LinkedResourceType, { main: string; glow: string }> = {
+  energy: { main: "#fb923c", glow: "rgba(251, 146, 60, 0.55)" },
+  minerals: { main: "#a78bfa", glow: "rgba(167, 139, 250, 0.55)" },
+  oxygen: { main: "#34d399", glow: "rgba(52, 211, 153, 0.55)" },
+};
+
+const CENTRAL_DOME_RX = HEX_RADIUS * 4.55;
+const CENTRAL_DOME_RY = CENTRAL_DOME_RX * OBLIQUE_TILT_SCALE;
+
+/**
+ * Pass 1 of the Central Sanctuary Dome: foundation shadow, titanium bulkhead ring,
+ * pressurized interior deck, and perimeter airlock ports.
+ */
+function drawCentralDomeFoundation(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  t: number,
+  reducedMotion: boolean,
+  surgeActive: boolean,
+) {
+  ctx.save();
+
+  const shadow = ctx.createRadialGradient(cx + 8, cy + 16, rx * 0.55, cx + 8, cy + 16, rx * 1.18);
+  shadow.addColorStop(0, "rgba(1, 5, 13, 0.68)");
+  shadow.addColorStop(0.75, "rgba(1, 5, 13, 0.32)");
+  shadow.addColorStop(1, "rgba(1, 5, 13, 0)");
+  ctx.fillStyle = shadow;
+  ctx.beginPath();
+  ctx.ellipse(cx + 8, cy + 16, rx * 1.15, ry * 1.15, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#0b1a2e";
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 10, rx + 10, ry + 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const rimGrad = ctx.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
+  rimGrad.addColorStop(0, "#475569");
+  rimGrad.addColorStop(0.45, "#1e3a5f");
+  rimGrad.addColorStop(1, "#0f172a");
+  ctx.fillStyle = rimGrad;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx + 9, ry + 6.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const deckGrad = ctx.createRadialGradient(cx - 22, cy - 18, 12, cx, cy, rx);
+  deckGrad.addColorStop(0, surgeActive ? "rgba(251, 191, 36, 0.24)" : "rgba(56, 189, 248, 0.20)");
+  deckGrad.addColorStop(0.58, "rgba(12, 34, 58, 0.90)");
+  deckGrad.addColorStop(1, "rgba(6, 18, 34, 0.96)");
+  ctx.fillStyle = deckGrad;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx - 3, ry - 2.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(125, 211, 252, 0.12)";
+  ctx.lineWidth = 1;
+  for (const frac of [0.36, 0.68, 0.94]) {
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx * frac, ry * frac, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const pulse = reducedMotion ? 0.75 : 0.6 + 0.4 * Math.sin(t * 2.2);
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const px = cx + Math.cos(a) * (rx + 2);
+    const py = cy + Math.sin(a) * (ry + 1.5);
+    ctx.fillStyle = "#334155";
+    ctx.beginPath();
+    ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = surgeActive
+      ? `rgba(253, 224, 71, ${0.55 * pulse})`
+      : `rgba(56, 189, 248, ${0.45 * pulse})`;
+    ctx.beginPath();
+    ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Pass 2 of the Central Sanctuary Dome: translucent geodesic canopy with ribs and
+ * specular streaks drawn over interior components while keeping them readable.
+ */
+function drawCentralDomeCanopy(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  t: number,
+  reducedMotion: boolean,
+  surgeActive: boolean,
+) {
+  ctx.save();
+  const pulse = reducedMotion ? 0.85 : 0.75 + 0.25 * Math.sin(t * 1.8);
+  const canopyTopY = cy - ry * 1.18;
+
+  const glass = ctx.createRadialGradient(
+    cx - rx * 0.28,
+    cy - ry * 0.55,
+    rx * 0.08,
+    cx,
+    cy - ry * 0.1,
+    rx * 1.08,
+  );
+  glass.addColorStop(0, "rgba(224, 242, 254, 0.14)");
+  glass.addColorStop(0.45, surgeActive ? "rgba(251, 191, 36, 0.06)" : "rgba(56, 189, 248, 0.06)");
+  glass.addColorStop(0.84, "rgba(14, 116, 144, 0.04)");
+  glass.addColorStop(1, surgeActive ? "rgba(253, 224, 71, 0.20)" : "rgba(125, 211, 252, 0.20)");
+
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx + 2, ry + 1.5, 0, 0, Math.PI, false);
+  ctx.bezierCurveTo(
+    cx - rx * 1.02,
+    canopyTopY + ry * 0.22,
+    cx + rx * 1.02,
+    canopyTopY + ry * 0.22,
+    cx + rx + 2,
+    cy,
+  );
+  ctx.closePath();
+  ctx.fillStyle = glass;
+  ctx.fill();
+
+  ctx.strokeStyle = surgeActive
+    ? `rgba(254, 240, 138, ${0.24 * pulse})`
+    : `rgba(186, 230, 253, ${0.22 * pulse})`;
+  ctx.lineWidth = 1.25;
+  for (const offset of [-0.66, -0.32, 0, 0.32, 0.66]) {
+    const span = Math.sqrt(Math.max(0.05, 1 - offset * offset));
+    ctx.beginPath();
+    ctx.moveTo(cx + rx * offset * 0.96, cy + span * ry);
+    ctx.quadraticCurveTo(
+      cx + rx * offset * 0.55,
+      canopyTopY + ry * 0.08,
+      cx + rx * offset * 0.92,
+      cy - span * ry * 0.82,
+    );
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(cx - rx - 2, cy);
+  ctx.bezierCurveTo(
+    cx - rx * 0.98,
+    canopyTopY + ry * 0.22,
+    cx + rx * 0.98,
+    canopyTopY + ry * 0.22,
+    cx + rx + 2,
+    cy,
+  );
+  ctx.strokeStyle = surgeActive
+    ? `rgba(253, 224, 71, ${0.58 * pulse})`
+    : `rgba(125, 211, 252, ${0.52 * pulse})`;
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx + 2, ry + 1.5, 0, 0.06, Math.PI - 0.06, false);
+  ctx.strokeStyle = surgeActive ? "rgba(251, 191, 36, 0.55)" : "rgba(56, 189, 248, 0.48)";
+  ctx.lineWidth = 2.6;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(cx - rx * 0.62, cy - ry * 0.44);
+  ctx.quadraticCurveTo(cx - rx * 0.22, canopyTopY + ry * 0.36, cx + rx * 0.16, canopyTopY + ry * 0.42);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.30)";
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = "round";
+  ctx.stroke();
+
+  const plaqueY = cy + ry + 6;
+  ctx.font = "800 9px ui-sans-serif, system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const label = "CENTRAL SANCTUARY DOME";
+  const lw = ctx.measureText(label).width + 16;
+  ctx.fillStyle = "rgba(4, 15, 30, 0.84)";
+  drawRoundedRect(ctx, cx - lw / 2, plaqueY - 8.5, lw, 17, 8.5);
+  ctx.fill();
+  ctx.strokeStyle = surgeActive ? "rgba(253, 224, 71, 0.55)" : "rgba(56, 189, 248, 0.45)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = surgeActive ? "#fef08a" : "#bae6fd";
+  ctx.fillText(label, cx, plaqueY + 0.5);
+
+  ctx.restore();
+}
+
+/**
+ * Umbilical conduits from internal dome components through the dome airlock
+ * to scarce external resource nodes, with inward-flowing resource pulses.
+ */
+function drawUmbilicalResourceLinks(
+  ctx: CanvasRenderingContext2D,
+  links: ResourceLink[],
+  tilePositions: Array<{ x: number; y: number }>,
+  domeCenter: { x: number; y: number },
+  domeRx: number,
+  domeRy: number,
+  t: number,
+  reducedMotion: boolean,
+  surgeActive: boolean,
+) {
+  if (links.length === 0) return;
+  ctx.save();
+  ctx.lineCap = "round";
+
+  for (const link of links) {
+    const compPos = tilePositions[link.componentIdx];
+    const nodePos = tilePositions[link.nodeIdx];
+    if (!compPos || !nodePos) continue;
+
+    const palette = LINK_RESOURCE_COLORS[link.resourceType];
+    const dx = nodePos.x - domeCenter.x;
+    const dy = nodePos.y - domeCenter.y;
+    const ang = Math.atan2(dy / domeRy, dx / domeRx);
+    const airlockX = domeCenter.x + Math.cos(ang) * (domeRx + 2);
+    const airlockY = domeCenter.y + Math.sin(ang) * (domeRy + 1.5);
+    const extMidX = (airlockX + nodePos.x) / 2;
+    const extMidY = (airlockY + nodePos.y) / 2 + 12;
+
+    ctx.beginPath();
+    ctx.moveTo(airlockX + 2, airlockY + 6);
+    ctx.quadraticCurveTo(extMidX + 2, extMidY + 6, nodePos.x + 2, nodePos.y + 6);
+    ctx.strokeStyle = "rgba(1, 5, 13, 0.55)";
+    ctx.lineWidth = 6.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(compPos.x, compPos.y);
+    ctx.lineTo(airlockX, airlockY);
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+    ctx.lineWidth = 4.6;
+    ctx.stroke();
+    ctx.strokeStyle = palette.glow;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(airlockX, airlockY);
+    ctx.quadraticCurveTo(extMidX, extMidY, nodePos.x, nodePos.y);
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 5.6;
+    ctx.stroke();
+    ctx.strokeStyle = palette.main;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    ctx.fillStyle = "#1e293b";
+    ctx.beginPath();
+    ctx.arc(airlockX, airlockY, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = palette.main;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    if (!reducedMotion) {
+      const speed = surgeActive ? 0.95 : 0.58;
+      for (let p = 0; p < 3; p++) {
+        const phase = (t * speed + p * 0.333) % 1;
+        let px: number;
+        let py: number;
+        if (phase < 0.65) {
+          const u = phase / 0.65;
+          const inv = 1 - u;
+          px = inv * inv * nodePos.x + 2 * inv * u * extMidX + u * u * airlockX;
+          py = inv * inv * nodePos.y + 2 * inv * u * extMidY + u * u * airlockY;
+        } else {
+          const u = (phase - 0.65) / 0.35;
+          px = airlockX + (compPos.x - airlockX) * u;
+          py = airlockY + (compPos.y - airlockY) * u;
+        }
+        ctx.fillStyle = palette.glow;
+        ctx.beginPath();
+        ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
 function getBuildingYieldTag(
   tile: SeabedTile,
   connected: boolean,
+  linkedToExternalNode: boolean,
   networkBonusPct: number,
 ): { text: string; color: string } | null {
   const b = tile.building;
@@ -1027,23 +1337,26 @@ function getBuildingYieldTag(
   const def = BUILDING_DEFS[b.type];
   const levelMult = 1 + (b.level - 1) * 0.65;
   const netMult = connected && b.type !== "command" ? 1 + networkBonusPct / 100 : 1;
-  const hasTerrain = def.preferredTerrain && tile.terrain === def.preferredTerrain;
-  const terrainMult = hasTerrain ? (def.terrainBonusMultiplier ?? 1) : 1;
+  const legacyTerrain =
+    !isInsideCentralDome(tile.x, tile.y) && def.preferredTerrain && tile.terrain === def.preferredTerrain;
+  const terrainMult =
+    linkedToExternalNode || legacyTerrain ? (def.terrainBonusMultiplier ?? EXTERNAL_LINK_MULTIPLIER) : 1;
+  const linkMark = linkedToExternalNode ? " ⛓" : "";
 
   if (b.type === "dome" || b.type === "arcology") {
     return { text: `+${Math.round(def.popCapacity * levelMult)} Pop`, color: "#7dd3fc" };
   }
   if (b.type === "thermal" && def.baseRates.energy) {
     const val = def.baseRates.energy * levelMult * netMult * terrainMult;
-    return { text: `+${val.toFixed(0)}⚡`, color: "#fdba74" };
+    return { text: `+${val.toFixed(1)}⚡${linkMark}`, color: "#fdba74" };
   }
   if (b.type === "harvester" && def.baseRates.minerals) {
     const val = def.baseRates.minerals * levelMult * netMult * terrainMult;
-    return { text: `+${val.toFixed(0)}💎`, color: "#c4b5fd" };
+    return { text: `+${val.toFixed(1)}💎${linkMark}`, color: "#c4b5fd" };
   }
   if (b.type === "farm" && def.baseRates.oxygen) {
     const val = def.baseRates.oxygen * levelMult * netMult * terrainMult;
-    return { text: `+${val.toFixed(0)} O₂`, color: "#6ee7b7" };
+    return { text: `+${val.toFixed(1)} O₂${linkMark}`, color: "#6ee7b7" };
   }
   if (b.type === "spire" && def.baseRates.credits) {
     const val = def.baseRates.credits * levelMult * netMult;
@@ -1053,7 +1366,7 @@ function getBuildingYieldTag(
     return { text: `+${def.happinessBonus}% Joy`, color: "#f9a8d4" };
   }
   if (b.type === "command") {
-    return { text: "NEXUS", color: "#67e8f9" };
+    return { text: "CORE", color: "#67e8f9" };
   }
   return null;
 }
@@ -1061,6 +1374,10 @@ function getBuildingYieldTag(
 export function SeabedMap({
   state,
   connectedIndices,
+  activeLinks,
+  linkedComponentIndices,
+  linkedNodeIndices,
+  linkingFromIdx,
   selectedTool,
   selectedTile,
   recommendedTile,
@@ -1080,6 +1397,10 @@ export function SeabedMap({
   const propsRef = useRef({
     state,
     connectedIndices,
+    activeLinks,
+    linkedComponentIndices,
+    linkedNodeIndices,
+    linkingFromIdx,
     selectedTool,
     selectedTile,
     recommendedTile,
@@ -1094,6 +1415,10 @@ export function SeabedMap({
     propsRef.current = {
       state,
       connectedIndices,
+      activeLinks,
+      linkedComponentIndices,
+      linkedNodeIndices,
+      linkingFromIdx,
       selectedTool,
       selectedTile,
       recommendedTile,
@@ -1106,6 +1431,10 @@ export function SeabedMap({
   }, [
     state,
     connectedIndices,
+    activeLinks,
+    linkedComponentIndices,
+    linkedNodeIndices,
+    linkingFromIdx,
     selectedTool,
     selectedTile,
     recommendedTile,
@@ -1319,6 +1648,10 @@ export function SeabedMap({
       const {
         state: curState,
         connectedIndices: curConnected,
+        activeLinks: curLinks,
+        linkedComponentIndices: curLinkedComponents,
+        linkedNodeIndices: curLinkedNodes,
+        linkingFromIdx: curLinkingFrom,
         selectedTool: curTool,
         selectedTile: curSelected,
         recommendedTile: curRecommended,
@@ -1353,13 +1686,44 @@ export function SeabedMap({
       ctx.scale(cam.zoom, cam.zoom);
       ctx.translate(-cam.x, -cam.y);
 
-      // 4. Procedural Oblique 2.5D Hex Seabed Slabs (Y-depth sorted)
+      // 4. Procedural Oblique 2.5D Hex Seabed Slabs (Y-depth sorted): external seabed first
       for (const idx of depthSortedIndices) {
         const tile = curState.tiles[idx];
+        if (isInsideCentralDome(tile.x, tile.y)) continue;
         const pos = tilePositions[idx];
         const unlocked = unlockedSet.has(idx);
         const isNodeHighlighted = unlocked && curFilter !== "all" && tile.terrain === curFilter;
         drawProceduralObliqueHex(ctx, tile, pos.x, pos.y, unlocked, isNodeHighlighted);
+      }
+
+      // 4b. Central Sanctuary Dome pass 1: foundation ring & pressurized deck
+      const domeCenter = tilePositions[4 * GRID_SIZE + 4];
+      drawCentralDomeFoundation(
+        ctx,
+        domeCenter.x,
+        domeCenter.y,
+        CENTRAL_DOME_RX,
+        CENTRAL_DOME_RY,
+        t,
+        reducedMotion,
+        curSurge,
+      );
+
+      // 4c. Interior dome deck slots
+      for (const idx of depthSortedIndices) {
+        const tile = curState.tiles[idx];
+        if (!isInsideCentralDome(tile.x, tile.y)) continue;
+        const pos = tilePositions[idx];
+        const unlocked = unlockedSet.has(idx);
+        drawProceduralObliqueHex(ctx, tile, pos.x, pos.y, unlocked, false);
+        if (unlocked && !tile.building) {
+          traceHexPath(ctx, pos.x, pos.y, HEX_RADIUS - 6);
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
 
       // 5. Sine-wave underwater caustics rippling across unlocked seabed
@@ -1499,6 +1863,19 @@ export function SeabedMap({
       }
       ctx.restore();
 
+      // 7b. Umbilical resource links (internal component -> airlock -> scarce external node)
+      drawUmbilicalResourceLinks(
+        ctx,
+        curLinks,
+        tilePositions,
+        domeCenter,
+        CENTRAL_DOME_RX,
+        CENTRAL_DOME_RY,
+        t,
+        reducedMotion,
+        curSurge,
+      );
+
       // 8. Y-Depth Sorted Props, 2-Pass Geodesic Domes, Animated Machinery & Soft Procedural Fog
       const nowEpoch = Date.now();
       for (const idx of depthSortedIndices) {
@@ -1508,6 +1885,47 @@ export function SeabedMap({
 
         if (unlocked) {
           drawSeabedProps(ctx, tile, pos.x, pos.y, t, reducedMotion);
+
+          if (!isInsideCentralDome(tile.x, tile.y) && tile.terrain !== "plain") {
+            const nodeColor = NODE_COLORS[tile.terrain];
+            const isLinked = curLinkedNodes.has(idx);
+            const pulse = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(t * 3.1 + idx);
+            ctx.save();
+            ctx.beginPath();
+            ctx.ellipse(
+              pos.x,
+              pos.y + 1,
+              HEX_RADIUS * 0.78,
+              HEX_RADIUS * 0.78 * OBLIQUE_TILT_SCALE,
+              0,
+              0,
+              Math.PI * 2,
+            );
+            ctx.strokeStyle = nodeColor;
+            ctx.lineWidth = isLinked ? 2.4 : 1.7;
+            if (!isLinked) ctx.setLineDash([5, 4]);
+            ctx.globalAlpha = isLinked ? 0.92 : 0.45 + 0.35 * pulse;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
+
+            if (cam.zoom >= 0.72) {
+              ctx.font = "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              const tagText = isLinked ? "⛓ LINKED" : "SCARCE NODE";
+              const tw = ctx.measureText(tagText).width + 10;
+              ctx.fillStyle = "rgba(4, 12, 24, 0.82)";
+              drawRoundedRect(ctx, pos.x - tw / 2, pos.y + 16, tw, 13, 6.5);
+              ctx.fill();
+              ctx.strokeStyle = `${nodeColor}88`;
+              ctx.lineWidth = 0.9;
+              ctx.stroke();
+              ctx.fillStyle = nodeColor;
+              ctx.fillText(tagText, pos.x, pos.y + 22.8);
+            }
+            ctx.restore();
+          }
 
           if (tile.building) {
             const age = Math.max(0, nowEpoch - tile.building.builtAt);
@@ -1566,16 +1984,53 @@ export function SeabedMap({
         }
       }
 
+      // 8b. Central Sanctuary Dome pass 2: translucent geodesic canopy
+      drawCentralDomeCanopy(
+        ctx,
+        domeCenter.x,
+        domeCenter.y,
+        CENTRAL_DOME_RX,
+        CENTRAL_DOME_RY,
+        t,
+        reducedMotion,
+        curSurge,
+      );
+
+      // 8c. Manual link mode: highlight available scarce external nodes
+      if (curLinkingFrom !== null) {
+        const srcTile = curState.tiles[curLinkingFrom];
+        const srcPos = tilePositions[curLinkingFrom];
+        if (srcTile?.building && srcPos) {
+          const candidates = findAvailableExternalNodes(curState, srcTile.building.type);
+          for (const cTile of candidates) {
+            const cPos = tilePositions[cTile.y * GRID_SIZE + cTile.x];
+            if (!cPos) continue;
+            ctx.save();
+            ctx.setLineDash([6, 5]);
+            ctx.beginPath();
+            ctx.moveTo(srcPos.x, srcPos.y);
+            ctx.lineTo(cPos.x, cPos.y);
+            ctx.strokeStyle = "rgba(34, 211, 238, 0.72)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+            drawHolographicPreview(ctx, cPos.x, cPos.y, true, "TAP TO LINK", t, reducedMotion);
+          }
+        }
+      }
+
       // 9. Glowing Holographic Placement Preview (Cyan = Valid, Coral-Red = Invalid)
       if (curHover) {
         const hIdx = curHover.y * GRID_SIZE + curHover.x;
         const hTile = curState.tiles[hIdx];
         const pos = tilePositions[hIdx];
         if (hTile && pos) {
-          if (curTool !== "inspect" && curTool !== "demolish") {
+          if (curTool !== "inspect" && curTool !== "demolish" && curLinkingFrom === null) {
             const def = BUILDING_DEFS[curTool];
             const unlocked = isTileExpanded(curState, hTile.x, hTile.y);
             const frontier = isFrontierTile(curState, hTile.x, hTile.y);
+            const insideDome = isInsideCentralDome(hTile.x, hTile.y);
             const techOk = !def.requiredTech || curState.unlockedTechs.includes(def.requiredTech);
             const cost = getBuildingCost(curTool, curState.unlockedTechs);
             const affordOk = canAfford(curState.resources, cost);
@@ -1586,16 +2041,42 @@ export function SeabedMap({
               previewLabel = frontier ? "TAP TO SURVEY" : "FOG LOCKED";
             } else if (hTile.building) {
               previewLabel = "INSPECT / UPGRADE";
+            } else if (!insideDome && hTile.terrain !== "plain") {
+              previewLabel = "EXTERNAL NODE · LINK FROM DOME";
+            } else if (def.placementZone === "dome" && !insideDome) {
+              previewLabel = "INSIDE DOME ONLY";
             } else if (!techOk) {
               previewLabel = "TECH LOCKED";
             } else if (!affordOk) {
               previewLabel = "LOW FUNDS";
             } else {
               valid = true;
-              const isBonus = def.preferredTerrain && hTile.terrain === def.preferredTerrain;
-              previewLabel = isBonus
-                ? `${def.shortName.toUpperCase()} 2×!`
-                : `BUILD ${def.shortName.toUpperCase()}`;
+              const availNodes = LINKABLE_COMPONENT_MAP[curTool]
+                ? findAvailableExternalNodes(curState, curTool)
+                : [];
+              if (availNodes.length > 0) {
+                availNodes.sort(
+                  (a, b) =>
+                    gridHexDistance(hTile.x, hTile.y, a.x, a.y) -
+                    gridHexDistance(hTile.x, hTile.y, b.x, b.y),
+                );
+                const targetPos = tilePositions[availNodes[0].y * GRID_SIZE + availNodes[0].x];
+                if (targetPos) {
+                  ctx.save();
+                  ctx.setLineDash([5, 5]);
+                  ctx.beginPath();
+                  ctx.moveTo(pos.x, pos.y);
+                  ctx.lineTo(targetPos.x, targetPos.y);
+                  ctx.strokeStyle = "rgba(34, 211, 238, 0.72)";
+                  ctx.lineWidth = 2;
+                  ctx.stroke();
+                  ctx.setLineDash([]);
+                  ctx.restore();
+                }
+                previewLabel = `${def.shortName.toUpperCase()} · AUTO-LINK ${EXTERNAL_LINK_MULTIPLIER}×`;
+              } else {
+                previewLabel = `BUILD ${def.shortName.toUpperCase()}`;
+              }
             }
 
             drawHolographicPreview(ctx, pos.x, pos.y, valid, previewLabel, t, reducedMotion);
@@ -1650,7 +2131,12 @@ export function SeabedMap({
           if (!unlockedSet.has(idx)) continue;
           const tile = curState.tiles[idx];
           if (!tile.building) continue;
-          const tag = getBuildingYieldTag(tile, curConnected.has(idx), networkBonusPct);
+          const tag = getBuildingYieldTag(
+            tile,
+            curConnected.has(idx),
+            curLinkedComponents.has(idx),
+            networkBonusPct,
+          );
           if (!tag) continue;
           const pos = tilePositions[idx];
           const bob = reducedMotion ? 0 : Math.sin(t * 1.9 + tile.x + tile.y) * 1.4;
