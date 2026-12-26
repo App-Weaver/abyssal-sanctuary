@@ -82,7 +82,7 @@ export function MapDetailCard({
 
   if (!unlocked) {
     return (
-      <div className="animate-notice-in flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-[#0a1c34] px-3 py-1.5 text-xs">
+      <div className="animate-sheet-up flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-[#0a1c34]/85 px-3 py-1.5 text-xs backdrop-blur-md">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-bold text-amber-200">
             <Lock className="h-3.5 w-3.5 shrink-0" />
@@ -178,7 +178,7 @@ export function MapDetailCard({
     }
 
     return (
-      <div className="animate-notice-in flex items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-[#0a1e38] px-3 py-1.5 text-xs">
+      <div className="animate-sheet-up flex items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-[#0a1e38]/88 px-3 py-1.5 text-xs backdrop-blur-md">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5 font-bold text-white">
             <span className="font-mono text-[10px] text-cyan-400">{coord}</span>
@@ -254,7 +254,7 @@ export function MapDetailCard({
   const canQuickBuild = !disabled && canAfford(state.resources, recCost);
 
   return (
-    <div className="animate-notice-in flex items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-[#091c34] px-3 py-1.5 text-xs">
+    <div className="animate-sheet-up flex items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-[#091c34]/88 px-3 py-1.5 text-xs backdrop-blur-md">
       <div className="min-w-0">
         <div className="flex items-center gap-1.5 font-bold text-white">
           <span className="font-mono text-[10px] text-cyan-400">{coord}</span>

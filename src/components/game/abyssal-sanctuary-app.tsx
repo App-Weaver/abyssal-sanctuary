@@ -150,8 +150,9 @@ export function AbyssalSanctuaryApp() {
   }, []);
 
   const spawnParticle = useCallback((x: number, y: number, color: string, label?: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setParticles((prev) => [...prev.slice(-10), { id, x, y, color, label }]);
+    const nowMs = Date.now();
+    const id = `${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+    setParticles((prev) => [...prev.slice(-10), { id, x, y, color, label, createdAt: nowMs }]);
     setTimeout(() => {
       setParticles((prev) => prev.filter((p) => p.id !== id));
     }, 950);
@@ -614,10 +615,25 @@ export function AbyssalSanctuaryApp() {
     : null;
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#040b16] text-slate-100">
-      {/* TOP HUD */}
-      <header className="shrink-0 border-b border-cyan-500/20 bg-[#061326]/95 px-2.5 pt-2 pb-2 backdrop-blur-md sm:px-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-1.5">
+    <div className="relative h-[100dvh] w-full overflow-hidden bg-[#030914] text-slate-100">
+      {/* FULL-VIEWPORT INTERACTIVE HEXAGONAL CANVAS */}
+      <div className="absolute inset-0 z-0">
+        <SeabedMap
+          state={state}
+          connectedIndices={economy.connectedIndices}
+          selectedTool={selectedTool}
+          selectedTile={selectedTile}
+          recommendedTile={recommendedTile}
+          particles={particles}
+          shaking={shaking}
+          surgeActive={economy.surgeActive}
+          onTileTap={handleTileTap}
+        />
+      </div>
+
+      {/* FLOATING TRANSLUCENT TOP HUD */}
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-30 px-2 pt-2 sm:px-4 sm:pt-3">
+        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-500/25 bg-[#051124]/78 px-2.5 py-2 shadow-xl backdrop-blur-md sm:px-3.5">
           {/* Row 1: Brand + Mode + Pop + Controls */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -802,11 +818,11 @@ export function AbyssalSanctuaryApp() {
         </div>
       </header>
 
-      {/* CENTER SEABED VIEWPORT */}
-      <main className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden">
+      {/* FLOATING STATUS / EVENT / TOAST BANNERS */}
+      <div className="pointer-events-none absolute inset-x-0 top-[116px] z-20 flex flex-col items-center gap-1.5 px-3">
         {/* Readable Deficit Alert / Active Event Pill */}
         {(economy.oxygenDeficit || economy.energyDeficit) && !dailyFinished && (
-          <div className="z-20 mt-1.5 flex items-center gap-2 rounded-full border border-rose-400/70 bg-rose-950/90 px-3 py-1 text-xs font-semibold text-rose-100 shadow-lg">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-rose-400/70 bg-rose-950/90 px-3 py-1 text-xs font-semibold text-rose-100 shadow-lg backdrop-blur-md">
             <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
             <span>
               {economy.oxygenDeficit ? "Oxygen depleted!" : "Thermal Energy depleted!"}
@@ -822,7 +838,7 @@ export function AbyssalSanctuaryApp() {
         )}
 
         {state.activeEvent && state.activeEvent.expiresAt > now && !economy.oxygenDeficit && !economy.energyDeficit && (
-          <div className="z-20 mt-1.5 flex items-center gap-2 rounded-full border border-cyan-400/40 bg-cyan-950/85 px-3 py-1 text-[11px] font-semibold text-cyan-100 shadow">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-400/40 bg-cyan-950/85 px-3 py-1 text-[11px] font-semibold text-cyan-100 shadow backdrop-blur-md">
             <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
             <span>
               {state.activeEvent.title}: {state.activeEvent.description}
@@ -835,7 +851,7 @@ export function AbyssalSanctuaryApp() {
           <button
             type="button"
             onClick={() => setOfflineSummary(null)}
-            className="animate-notice-in z-30 mt-1.5 flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-950/90 px-3 py-1.5 text-xs text-emerald-100 shadow-lg"
+            className="animate-notice-in pointer-events-auto flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-950/90 px-3 py-1.5 text-xs text-emerald-100 shadow-lg backdrop-blur-md"
           >
             <span>
               Offline {Math.round(offlineSummary.elapsedSeconds / 60)}m: +
@@ -848,85 +864,73 @@ export function AbyssalSanctuaryApp() {
 
         {/* Transient Action Toast */}
         {toast && (
-          <div className="animate-notice-in pointer-events-none absolute top-3 z-30 rounded-full border border-cyan-400/40 bg-[#071a33]/95 px-3.5 py-1.5 text-xs font-semibold text-cyan-100 shadow-xl">
+          <div className="animate-notice-in rounded-full border border-cyan-400/40 bg-[#071a33]/92 px-3.5 py-1.5 text-xs font-semibold text-cyan-100 shadow-xl backdrop-blur-md">
             {toast}
           </div>
         )}
+      </div>
 
-        <SeabedMap
-          state={state}
-          connectedIndices={economy.connectedIndices}
-          selectedTool={selectedTool}
-          selectedTile={selectedTile}
-          recommendedTile={recommendedTile}
-          particles={particles}
-          shaking={shaking}
-          surgeActive={economy.surgeActive}
-          onTileTap={handleTileTap}
-        />
+      {/* Daily Sprint Completion Overlay (1-tap Play Again + Closest Milestone) */}
+      {dailyFinished && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="animate-sheet-up w-full max-w-sm rounded-2xl border border-amber-400/50 bg-[#07162b] p-5 text-center shadow-2xl">
+            <div className="text-xs font-bold tracking-wider text-amber-300 uppercase">
+              Daily Seabed Complete · {state.dailyDateKey}
+            </div>
+            <div className="mt-2 font-mono text-4xl font-black text-cyan-300">
+              {Math.floor(state.peakPopulation)}
+            </div>
+            <div className="text-xs text-slate-300">
+              Peak Sanctuary Citizens · {economy.happiness}% Joy · Sector {state.sectorTier}
+            </div>
 
-        {/* Daily Sprint Completion Overlay (1-tap Play Again + Closest Milestone) */}
-        {dailyFinished && (
-          <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-            <div className="animate-sheet-up w-full max-w-sm rounded-2xl border border-amber-400/50 bg-[#07162b] p-5 text-center shadow-2xl">
-              <div className="text-xs font-bold tracking-wider text-amber-300 uppercase">
-                Daily Seabed Complete · {state.dailyDateKey}
-              </div>
-              <div className="mt-2 font-mono text-4xl font-black text-cyan-300">
-                {Math.floor(state.peakPopulation)}
-              </div>
-              <div className="text-xs text-slate-300">
-                Peak Sanctuary Citizens · {economy.happiness}% Joy · Sector {state.sectorTier}
-              </div>
-
-              {nextMilestone && (
-                <div className="mt-4 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-left">
-                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                    <span>Next Milestone: {nextMilestone.title}</span>
-                    <span className="text-cyan-300">{nextMilestone.pct}%</span>
-                  </div>
-                  <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-800">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400"
-                      style={{ width: `${nextMilestone.pct}%` }}
-                    />
-                  </div>
+            {nextMilestone && (
+              <div className="mt-4 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-left">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                  <span>Next Milestone: {nextMilestone.title}</span>
+                  <span className="text-cyan-300">{nextMilestone.pct}%</span>
                 </div>
-              )}
+                <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400"
+                    style={{ width: `${nextMilestone.pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
-              <div className="mt-4 flex flex-col gap-2">
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setShowLeaderboard(true)}
+                className="min-h-[46px] w-full rounded-xl bg-amber-400 px-4 text-sm font-bold text-slate-950 transition hover:bg-amber-300 active:scale-[0.98]"
+              >
+                Post Score to Daily Leaderboard
+              </button>
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowLeaderboard(true)}
-                  className="min-h-[46px] w-full rounded-xl bg-amber-400 px-4 text-sm font-bold text-slate-950 transition hover:bg-amber-300 active:scale-[0.98]"
+                  onClick={handlePlayAgainDaily}
+                  className="min-h-[44px] rounded-xl bg-cyan-500 px-3 text-xs font-bold text-slate-950 transition hover:bg-cyan-400 active:scale-[0.98]"
                 >
-                  Post Score to Daily Leaderboard
+                  Play Again
                 </button>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={handlePlayAgainDaily}
-                    className="min-h-[44px] rounded-xl bg-cyan-500 px-3 text-xs font-bold text-slate-950 transition hover:bg-cyan-400 active:scale-[0.98]"
-                  >
-                    Play Again
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchMode("sanctuary")}
-                    className="min-h-[44px] rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
-                  >
-                    Main Sanctuary
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchMode("sanctuary")}
+                  className="min-h-[44px] rounded-xl border border-slate-700 bg-slate-900 px-3 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
+                >
+                  Main Sanctuary
+                </button>
               </div>
             </div>
           </div>
-        )}
-      </main>
+        </div>
+      )}
 
-      {/* BOTTOM 40% THUMB ZONE DOCK */}
-      <footer className="shrink-0 border-t border-cyan-500/20 bg-[#061326]/95 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:px-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-2">
+      {/* FLOATING TRANSLUCENT BOTTOM THUMB-ZONE HUD */}
+      <footer className="pointer-events-none absolute inset-x-0 bottom-0 z-30 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-3">
+        <div className="pointer-events-auto mx-auto flex max-w-3xl flex-col gap-1.5 rounded-2xl border border-cyan-500/25 bg-[#051124]/82 p-2 shadow-2xl backdrop-blur-md sm:p-2.5">
           {/* Context Strip: Selected Building / Resource Node Inspector OR Next Milestone Momentum */}
           {inspectedTile ? (
             <MapDetailCard
